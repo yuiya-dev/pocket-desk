@@ -13,7 +13,9 @@ import hmac
 import io
 import json
 import logging
+import os
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -98,10 +100,15 @@ def token_valid(secret_hex, token):
 
 # --- network -----------------------------------------------------------------
 
+# Tailscale's installer adds it to PATH, but a program started before that doesn't see it.
+TAILSCALE = shutil.which("tailscale") or os.path.join(
+    os.environ.get("ProgramFiles", r"C:\Program Files"), "Tailscale", "tailscale.exe")
+
+
 def _tailscale(*args):
     try:
         out = subprocess.run(
-            ["tailscale", *args], capture_output=True, text=True, timeout=10,
+            [TAILSCALE, *args], capture_output=True, text=True, timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return out.stdout if out.returncode == 0 else ""
