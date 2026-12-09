@@ -30,34 +30,60 @@ Pocket Desk listens only on the PC itself (`127.0.0.1`) and on the PC's Tailscal
 ## Requirements
 
 - Windows 10 or 11
-- [Python](https://www.python.org/downloads/) 3.12 or newer
 - [Tailscale](https://tailscale.com/download) on the PC **and** on the phone, signed in to the
   same Tailscale network
+- Python 3.12 or newer
 
-`setup.ps1` adds Python and Tailscale to the PC with winget if they're missing.
+The installer adds Python and Tailscale to the PC with winget if they're missing.
 
 ## Install
 
-1. Download this repository (green **Code** button → **Download ZIP**, or `git clone`) and put
-   the folder somewhere permanent, e.g. `Documents\Pocket Desk`.
-2. In that folder, run:
+On the PC, open **PowerShell** (Start menu → type "PowerShell") and run:
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File setup.ps1
-   ```
+```powershell
+irm https://raw.githubusercontent.com/yuiya-dev/pocket-desk/main/install.ps1 | iex
+```
 
-   This installs Python and Tailscale with winget if they're missing (Windows asks you to
-   allow the Tailscale install), puts the Python libraries in a private `.venv` folder, makes
-   Pocket Desk start
-   automatically when you log into Windows (Task Scheduler task "Pocket Desk"), and starts it.
-3. A browser page opens on the PC: **create your password**. The page then shows the phone
+Or ask an AI assistant that can run commands on your PC, such as Claude Code:
+*"Install https://github.com/yuiya-dev/pocket-desk for me."*
+
+The installer ([install.ps1](install.ps1), then [setup.ps1](setup.ps1); both short, worth a read):
+
+- puts Pocket Desk in `%LOCALAPPDATA%\Pocket Desk`,
+- installs Python 3.13 and Tailscale with winget if they're missing (Windows asks you to allow
+  the Tailscale install),
+- makes Pocket Desk start whenever you log into Windows (Task Scheduler task "Pocket Desk"),
+  and starts it.
+
+Run it again any time to update; your password and settings are kept.
+
+Then, yourself:
+
+1. **Choose a password** on the page that opens on the PC. The page then shows the phone
    address (`http://100.x.x.x:8765`) and a QR code.
-4. On the phone, with Tailscale on, scan the QR code or open the address, and log in.
-   Then make it an app icon: iPhone (Safari) **Share → Add to Home Screen**; Android (Chrome)
-   **⋮ → Add to Home screen**.
+2. **Sign in to Tailscale** on the PC (its icon is by the clock), and install Tailscale on the
+   phone, signed in with the same account.
+3. On the phone, scan the QR code or open the address, and log in. Then make it an app icon:
+   iPhone (Safari) **Share → Add to Home Screen**; Android (Chrome) **⋮ → Add to Home screen**.
 
 Phones stay logged in for 30 days, or until the password is changed. To change the password
 or see the address again, open <http://127.0.0.1:8765> on the PC.
+
+**From a download or clone instead:** put the folder somewhere permanent and run
+`powershell -ExecutionPolicy Bypass -File setup.ps1` in it. It does the same, from that folder.
+
+### Notes for AI assistants
+
+If someone asks you to install this repository for them:
+
+- It runs on Windows 10/11 only. Run the one-line command above in PowerShell: it needs no
+  input, and running it again is safe. If you have already cloned the repository,
+  `powershell -ExecutionPolicy Bypass -File setup.ps1` in the clone does the same from there.
+- If Tailscale has to be installed, Windows shows an admin prompt that the person approves.
+- Leave the rest to the person: signing in to Tailscale on the PC and the phone, and choosing
+  the Pocket Desk password on the setup page (`http://127.0.0.1:8765`, which only works on the
+  PC). Don't pick, type or store the password for them.
+- The setup ends by printing what is left for them to do. Pass that on.
 
 ## Phone controls
 
@@ -133,10 +159,13 @@ Found a security problem? See [SECURITY.md](SECURITY.md).
 ## Uninstall
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File setup.ps1 -Uninstall
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Pocket Desk\setup.ps1" -Uninstall
 ```
 
-This stops Pocket Desk and removes the auto-start task. Then delete the folder.
+This stops Pocket Desk and removes the auto-start task. Then delete the
+`%LOCALAPPDATA%\Pocket Desk` folder. (Installed from a download or clone? Run
+`setup.ps1 -Uninstall` in that folder instead, then delete it.) Python and Tailscale stay
+installed; remove them in **Settings → Apps** if you don't need them.
 
 ## Troubleshooting
 
@@ -148,7 +177,8 @@ This stops Pocket Desk and removes the auto-start task. Then delete the folder.
 - **"Locked out".** Too many wrong passwords; wait 5 minutes.
 - **Clicks don't reach a window.** Windows doesn't let normal programs control the lock screen
   or admin (UAC) prompts, or windows of programs running as administrator.
-- **Logs** are in `pocket-desk.log` next to `pocket_desk.py`.
+- **Logs** are in `pocket-desk.log` next to `pocket_desk.py` (`%LOCALAPPDATA%\Pocket Desk`
+  for the one-line install).
 
 ## Limits
 
@@ -173,6 +203,7 @@ instead of the setup page, which makes it easy to test the phone UI on the deskt
 | `pocket_desk.py` | Web server: login, setup page, screen streaming, input handling |
 | `winput.py` | Windows mouse/keyboard input and window switching (ctypes, no extra packages) |
 | `static/` | Phone page (`index.html`, `app.js`, `style.css`), login and setup pages, icons |
+| `install.ps1` | One-line installer: downloads the latest version, then runs `setup.ps1` |
 | `setup.ps1` | Install / update / uninstall (Python and Tailscale if missing, virtual environment, auto-start task) |
 
 ## License
