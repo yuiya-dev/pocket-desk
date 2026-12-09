@@ -34,6 +34,8 @@ Pocket Desk listens only on the PC itself (`127.0.0.1`) and on the PC's Tailscal
 - [Tailscale](https://tailscale.com/download) on the PC **and** on the phone, signed in to the
   same Tailscale network
 
+`setup.ps1` adds Python and Tailscale to the PC with winget if they're missing.
+
 ## Install
 
 1. Download this repository (green **Code** button → **Download ZIP**, or `git clone`) and put
@@ -44,7 +46,9 @@ Pocket Desk listens only on the PC itself (`127.0.0.1`) and on the PC's Tailscal
    powershell -ExecutionPolicy Bypass -File setup.ps1
    ```
 
-   This installs the Python libraries into a private `.venv` folder, makes Pocket Desk start
+   This installs Python and Tailscale with winget if they're missing (Windows asks you to
+   allow the Tailscale install), puts the Python libraries in a private `.venv` folder, makes
+   Pocket Desk start
    automatically when you log into Windows (Task Scheduler task "Pocket Desk"), and starts it.
 3. A browser page opens on the PC: **create your password**. The page then shows the phone
    address (`http://100.x.x.x:8765`) and a QR code.
@@ -169,7 +173,7 @@ instead of the setup page, which makes it easy to test the phone UI on the deskt
 | `pocket_desk.py` | Web server: login, setup page, screen streaming, input handling |
 | `winput.py` | Windows mouse/keyboard input and window switching (ctypes, no extra packages) |
 | `static/` | Phone page (`index.html`, `app.js`, `style.css`), login and setup pages, icons |
-| `setup.ps1` | Install / uninstall (virtual environment, auto-start task) |
+| `setup.ps1` | Install / update / uninstall (Python and Tailscale if missing, virtual environment, auto-start task) |
 
 ## License
 
