@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pocket Desk</title>
+<link rel="icon" href="/icon-192.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="setup">
+<main>
+  <header>
+    <img src="/icon-192.png" alt="" width="56" height="56">
+    <div>
+      <h1>Pocket Desk</h1>
+      <p class="sub" id="sub">Control this PC from your phone.</p>
+    </div>
+  </header>
+
+  <section id="pw-card" class="card" hidden>
+    <h2 id="pw-title">Create your password</h2>
+    <p class="hint" id="pw-hint">You'll type this on your phone once. At least 8 characters.</p>
+    <form id="pw-form">
+      <input id="pw" type="password" placeholder="Password" autocomplete="new-password" required>
+      <input id="pw2" type="password" placeholder="Type it again" autocomplete="new-password" required>
+      <button type="submit" id="pw-btn">Save password</button>
+      <p id="pw-err" class="err" role="alert"></p>
+    </form>
+  </section>
+
+  <section id="phone-card" class="card" hidden>
+    <h2>Open it on your phone</h2>
+    <div class="phone">
+      <div id="qr" class="qr" aria-label="QR code for the phone address"></div>
+      <ol>
+        <li>Make sure <b>Tailscale</b> is on on your phone.</li>
+        <li>Scan this code with the camera, or open
+          <a id="url" target="_blank" rel="noopener"></a> in the phone's browser.</li>
+        <li>Log in with your password.</li>
+        <li>Make it an app icon. iPhone (Safari): <b>Share</b> → <b>Add to Home Screen</b>.
+          Android (Chrome): <b>⋮</b> → <b>Add to Home screen</b>.</li>
+      </ol>
+    </div>
+    <p class="hint" id="no-url" hidden>The phone address isn't ready yet: Tailscale needs to be connected on this PC.</p>
+    <p class="status" id="live"></p>
+    <button type="button" class="link" id="change">Change password</button>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+async function refresh() {
+  const s = await (await fetch("/api/state", { cache: "no-store" })).json();
+  $("pw-card").hidden = s.has_password;
+  $("phone-card").hidden = !s.has_password;
+  if (s.has_password) {
+    $("qr").innerHTML = s.qr;
+    $("url").textContent = s.phone_url; $("url").href = s.phone_url;
+    $("no-url").hidden = !!s.phone_url;
+    $("qr").hidden = !s.phone_url;
+    $("live").textContent = s.phones_connected
+      ? `● ${s.phones_connected} phone${s.phones_connected > 1 ? "s" : ""} connected now`
+      : "";
+  }
+  return s;
+}
+
+$("pw-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("pw-err").textContent = "";
+  $("pw-btn").disabled = true;
+  try {
+    const body = new URLSearchParams({ password: $("pw").value, confirm: $("pw2").value });
+    const r = await fetch("/setup", { method: "POST", body });
+    const j = await r.json();
+    if (!j.ok) { $("pw-err").textContent = j.error || "Couldn't save."; return; }
+    $("pw").value = $("pw2").value = "";
+    await refresh();
+  } catch { $("pw-err").textContent = "Pocket Desk isn't running."; }
+  finally { $("pw-btn").disabled = false; }
+});
+
+$("change").addEventListener("click", () => {
+  $("pw-title").textContent = "Change your password";
+  $("pw-hint").textContent = "Phones will need to log in again with the new one.";
+  $("pw-card").hidden = false;
+  $("pw").focus();
+});
+
+refresh();
+setInterval(() => { if ($("pw-card").hidden) refresh(); }, 5000);
+</script>
+</body>
+</html>

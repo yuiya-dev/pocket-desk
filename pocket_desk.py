@@ -1,0 +1,653 @@
+"""Pocket Desk - control this Windows PC from your phone over Tailscale.
+
+Run:  python pocket_desk.py
+First run opens a "Create password" page in this PC's browser. After that, open the
+phone address shown there (this PC's Tailscale address) in the phone's browser.
+"""
+
+import argparse
+import asyncio
+import concurrent.futures
+import hashlib
+import hmac
+import io
+import json
+import logging
+import secrets
+import subprocess
+import sys
+import time
+import webbrowser
+from pathlib import Path
+
+import mss
+from aiohttp import WSMsgType, web
+from PIL import Image
+
+import winput
+
+APP_DIR = Path(__file__).resolve().parent
+STATIC_DIR = APP_DIR / "static"
+DEFAULT_CONFIG = APP_DIR / "config.json"
+
+DEFAULTS = {
+    "port": 8765,
+    "bind": "tailscale",      # "tailscale" = this PC + its Tailscale address (100.x)
+                              # "local" = this PC only (e.g. behind Tailscale Serve)
+    "fps": 15,
+    "jpeg_quality": 60,
+    "max_width": 1280,        # frames are scaled down to this width for the phone
+    "keep_awake": True,       # stop Windows sleeping while Pocket Desk runs
+    "session_days": 30,       # how long a phone stays logged in
+    "phone_url": None,        # address shown on the setup page; normally worked out from Tailscale
+    "password": None,         # {"salt": hex, "iterations": n, "hash": hex}
+    "secret": None,           # signs login cookies; changes with the password
+}
+
+MAX_FAILS = 5                 # wrong passwords before a lockout
+LOCKOUT_SECONDS = 300
+PBKDF2_ITERATIONS = 600_000
+LOOPBACK = {"127.0.0.1", "::1"}
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+
+log = logging.getLogger("pocket-desk")
+
+
+# --- config & password -------------------------------------------------------
+
+def load_config(path):
+    cfg = dict(DEFAULTS)
+    if path.exists():
+        cfg.update(json.loads(path.read_text(encoding="utf-8")))
+    return cfg
+
+
+def save_config(path, cfg):
+    path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def hash_password(password, salt=None, iterations=PBKDF2_ITERATIONS):
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    return {"salt": salt.hex(), "iterations": iterations, "hash": digest.hex()}
+
+
+def check_password(password, stored):
+    if not stored:
+        return False
+    got = hash_password(password, bytes.fromhex(stored["salt"]), stored["iterations"])
+    return hmac.compare_digest(got["hash"], stored["hash"])
+
+
+def make_token(secret_hex, days):
+    exp = str(int(time.time() + days * 86400))
+    sig = hmac.new(bytes.fromhex(secret_hex), exp.encode(), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def token_valid(secret_hex, token):
+    try:
+        exp, sig = token.split(".", 1)
+        if int(exp) < time.time():
+            return False
+        good = hmac.new(bytes.fromhex(secret_hex), exp.encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, good)
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+# --- network -----------------------------------------------------------------
+
+def _tailscale(*args):
+    try:
+        out = subprocess.run(
+            ["tailscale", *args], capture_output=True, text=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return out.stdout if out.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def tailscale_ip():
+    lines = _tailscale("ip", "-4").strip().splitlines()
+    return lines[0] if lines and lines[0].startswith("100.") else None
+
+
+def tailscale_dns_name():
+    try:
+        return json.loads(_tailscale("status", "--json"))["Self"]["DNSName"].rstrip(".") or None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def fixed_hosts(bind):
+    """Addresses to listen on, for any `bind` other than "tailscale"."""
+    if bind == "local":
+        return ["127.0.0.1"]
+    return [h.strip() for h in str(bind).split(",") if h.strip()]
+
+
+async def wait_for_tailscale_ip():
+    while True:
+        ip = await asyncio.to_thread(tailscale_ip)
+        if ip:
+            return ip
+        log.warning("Tailscale is not connected yet; retrying in 15s")
+        await asyncio.sleep(15)
+
+
+def qr_svg(text):
+    try:
+        import qrcode
+        import qrcode.image.svg
+    except ImportError:
+        return ""
+    img = qrcode.make(text, image_factory=qrcode.image.svg.SvgPathImage, box_size=8, border=2)
+    return img.to_string(encoding="unicode")
+
+
+# --- screen capture ------------------------------------------------------------
+
+class Screen:
+    """Captures the main monitor on one dedicated thread (mss is not thread-safe)."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self._sct = None
+        self.monitor = None
+
+    @staticmethod
+    def _pick_primary(monitors):
+        # monitors[0] is all screens combined; the rest are in no fixed order.
+        screens = monitors[1:]
+        for mon in screens:
+            if mon.get("is_primary"):
+                return mon
+        for mon in screens:  # the main monitor always starts at (0, 0)
+            if mon["left"] == 0 and mon["top"] == 0:
+                return mon
+        return screens[0]
+
+    def _grab(self):
+        if self._sct is None:
+            self._sct = (getattr(mss, "MSS", None) or mss.mss)()
+        mon = self._pick_primary(self._sct.monitors)
+        self.monitor = mon
+        shot = self._sct.grab(mon)
+        img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
+        if img.width > self.cfg["max_width"]:
+            h = round(img.height * self.cfg["max_width"] / img.width)
+            img = img.resize((self.cfg["max_width"], h), Image.BILINEAR)
+        return img
+
+    def _grab_encoded(self, last_digest):
+        img = self._grab()
+        digest = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
+        if digest == last_digest:
+            return None, digest
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=max(1, min(95, int(self.cfg["jpeg_quality"]))))
+        return buf.getvalue(), digest
+
+    async def grab_encoded(self, last_digest):
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self.pool, self._grab_encoded, last_digest)
+
+    def to_screen(self, nx, ny):
+        """Phone sends 0..1 positions; turn them into real pixel coordinates."""
+        mon = self.monitor or {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        nx = min(max(float(nx), 0.0), 1.0)
+        ny = min(max(float(ny), 0.0), 1.0)
+        x = mon["left"] + round(nx * (mon["width"] - 1))
+        y = mon["top"] + round(ny * (mon["height"] - 1))
+        return x, y
+
+    def from_screen(self, x, y):
+        mon = self.monitor
+        if not mon:
+            return None, None
+        nx = (x - mon["left"]) / max(1, mon["width"] - 1)
+        ny = (y - mon["top"]) / max(1, mon["height"] - 1)
+        if not (0 <= nx <= 1 and 0 <= ny <= 1):
+            return None, None
+        return nx, ny
+
+    _carry = (0.0, 0.0)
+
+    def move_by(self, dx, dy):
+        """Trackpad move by (dx, dy) screen pixels, keeping sub-pixel leftovers so slow,
+        careful finger moves still add up."""
+        mon = self.monitor or {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        dx = max(-4000.0, min(4000.0, dx))
+        dy = max(-4000.0, min(4000.0, dy))
+        x, y = winput.cursor_pos()
+        if not (mon["left"] <= x < mon["left"] + mon["width"]
+                and mon["top"] <= y < mon["top"] + mon["height"]):
+            x, y = mon["left"] + mon["width"] // 2, mon["top"] + mon["height"] // 2
+        fx = self._carry[0] + dx
+        fy = self._carry[1] + dy
+        ix, iy = int(fx), int(fy)
+        self._carry = (fx - ix, fy - iy)
+        nx = min(max(x + ix, mon["left"]), mon["left"] + mon["width"] - 1)
+        ny = min(max(y + iy, mon["top"]), mon["top"] + mon["height"] - 1)
+        winput.move(nx, ny)
+
+
+# --- app -----------------------------------------------------------------------
+
+class Outbox:
+    """Per-phone mailbox holding only the newest frame and pointer position, so a slow
+    connection skips stale frames instead of falling behind."""
+
+    def __init__(self):
+        self.frame = None
+        self.cursor = None
+        self.last_cursor = None
+        self.seq = 0               # last pointer move from this phone that was applied
+        self.notes = []
+        self.ready = asyncio.Event()
+
+    def put_frame(self, frame):
+        self.frame = frame
+        self.ready.set()
+
+    def put_cursor(self, cursor):
+        self.cursor = cursor
+        self.ready.set()
+
+    def put_note(self, text):
+        self.notes.append(json.dumps({"t": "note", "s": text}))
+        self.ready.set()
+
+
+class PocketDesk:
+    def __init__(self, cfg, config_path):
+        self.cfg = cfg
+        self.config_path = config_path
+        self.screen = Screen(cfg)
+        self.fails = {}               # client ip -> (count, first_fail_time)
+        self.clients = {}             # ws -> Outbox
+        self.last_frame = None
+        self.broadcaster = None
+        self._phone_url = None
+        self._win_order = []          # Next app button: fixed cycling order
+        self._win_used = 0.0
+
+    # ---- who is asking ----
+    @staticmethod
+    def client_ip(request):
+        fwd = request.headers.get("X-Forwarded-For")
+        if request.remote in LOOPBACK and fwd:
+            return fwd.split(",")[0].strip()   # real phone address from Tailscale Serve
+        return request.remote or "?"
+
+    @staticmethod
+    def is_this_pc(request):
+        """True only for a browser on this PC itself, never for forwarded phone traffic."""
+        if request.app.get("dev_phone_view"):
+            return False  # test copies only: lets a PC browser see the phone pages
+        host = request.host.rsplit(":", 1)[0] if not request.host.startswith("[") \
+            else request.host.split("]")[0] + "]"
+        return (
+            request.remote in LOOPBACK
+            and host in LOCAL_HOSTS
+            and "X-Forwarded-For" not in request.headers
+            and not any(h.lower().startswith("tailscale-") for h in request.headers)
+        )
+
+    @staticmethod
+    def same_origin(request):
+        origin = request.headers.get("Origin")
+        if origin is None:
+            return True
+        allowed = {request.host, request.headers.get("X-Forwarded-Host", "")}
+        return origin.split("://", 1)[-1] in allowed
+
+    def phone_url(self):
+        if self.cfg.get("phone_url"):
+            return self.cfg["phone_url"]
+        if not self._phone_url:           # keep asking until Tailscale is up
+            name = tailscale_dns_name()
+            if self.cfg["bind"] == "tailscale":
+                ip = tailscale_ip()
+                self._phone_url = f"http://{ip}:{self.cfg['port']}" if ip else ""
+            else:
+                self._phone_url = f"http://{name}" if name else ""
+        return self._phone_url
+
+    # ---- auth ----
+    def logged_in(self, request):
+        secret = self.cfg.get("secret")
+        return bool(secret) and token_valid(secret, request.cookies.get("pd_session", ""))
+
+    def _locked_out(self, ip):
+        count, since = self.fails.get(ip, (0, 0))
+        if time.time() - since >= LOCKOUT_SECONDS:
+            self.fails.pop(ip, None)
+            return False
+        return count >= MAX_FAILS
+
+    # ---- pages ----
+    async def index(self, request):
+        if self.is_this_pc(request):
+            page = "setup.html"
+        elif not self.cfg.get("password"):
+            return web.Response(text="Pocket Desk isn't set up yet. Finish setup on the PC.")
+        else:
+            page = "index.html" if self.logged_in(request) else "login.html"
+        return web.FileResponse(STATIC_DIR / page, headers={"Cache-Control": "no-store"})
+
+    async def state(self, request):
+        if not self.is_this_pc(request):
+            raise web.HTTPForbidden()
+        url = await asyncio.to_thread(self.phone_url)
+        return web.json_response({
+            "has_password": bool(self.cfg.get("password")),
+            "phone_url": url,
+            "qr": qr_svg(url) if url else "",
+            "phones_connected": len(self.clients),
+        })
+
+    async def setup(self, request):
+        if not self.is_this_pc(request) or not self.same_origin(request):
+            raise web.HTTPForbidden()
+        data = await request.post()
+        pw, again = str(data.get("password", "")), str(data.get("confirm", ""))
+        if len(pw) < 8:
+            return web.json_response({"ok": False, "error": "Use at least 8 characters."}, status=400)
+        if len(pw) > 256:
+            return web.json_response({"ok": False, "error": "That's too long."}, status=400)
+        if pw != again:
+            return web.json_response({"ok": False, "error": "The two passwords don't match."}, status=400)
+        stored = await asyncio.to_thread(hash_password, pw)
+        self.cfg["password"] = stored
+        self.cfg["secret"] = secrets.token_hex(32)   # logs out every phone
+        disk = load_config(self.config_path)
+        disk.update(password=stored, secret=self.cfg["secret"])
+        save_config(self.config_path, disk)
+        for ws in list(self.clients):
+            await ws.close()
+        log.info("Password set from this PC")
+        return web.json_response({"ok": True})
+
+    async def login(self, request):
+        ip = self.client_ip(request)
+        if not self.same_origin(request):
+            raise web.HTTPForbidden()
+        if self._locked_out(ip):
+            log.warning("Login blocked (lockout) from %s", ip)
+            return web.json_response({"ok": False, "error": "Too many tries. Wait 5 minutes."}, status=429)
+        data = await request.post()
+        password = str(data.get("password", ""))[:256]
+        ok = await asyncio.to_thread(check_password, password, self.cfg.get("password"))
+        if not ok:
+            count, since = self.fails.get(ip, (0, time.time()))
+            self.fails[ip] = (count + 1, since)
+            log.warning("Wrong password from %s (%d/%d)", ip, count + 1, MAX_FAILS)
+            await asyncio.sleep(1)  # slow down guessing
+            return web.json_response({"ok": False, "error": "Wrong password."}, status=401)
+        self.fails.pop(ip, None)
+        days = self.cfg["session_days"]
+        log.info("Logged in from %s", ip)
+        resp = web.json_response({"ok": True})
+        secure = request.secure or request.headers.get("X-Forwarded-Proto") == "https"
+        resp.set_cookie("pd_session", make_token(self.cfg["secret"], days), httponly=True,
+                        samesite="Strict", secure=secure, max_age=int(days * 86400))
+        return resp
+
+    async def logout(self, request):
+        resp = web.Response(status=302, headers={"Location": "/"})
+        resp.del_cookie("pd_session")
+        return resp
+
+    # ---- streaming ----
+    def cursor_state(self):
+        """Where the PC's mouse pointer is, as 0..1 of the main monitor (None if off it)."""
+        nx, ny = self.screen.from_screen(*winput.cursor_pos())
+        if nx is None:
+            return None
+        mon = self.screen.monitor
+        return {"t": "cursor", "x": round(nx, 5), "y": round(ny, 5),
+                "w": mon["width"], "h": mon["height"]}
+
+    @staticmethod
+    def send_cursor(box, state):
+        # "q" = the last phone move applied, so the phone can tell a stale report
+        # (sent before its latest moves arrived) from a real one and not jump back.
+        msg = json.dumps({**state, "q": box.seq})
+        if msg != box.last_cursor:
+            box.last_cursor = msg
+            box.put_cursor(msg)
+
+    async def broadcast_loop(self):
+        digest = None
+        interval = 1.0 / max(1, min(int(self.cfg["fps"]), 30))
+        while self.clients:
+            started = time.perf_counter()
+            try:
+                frame, digest = await self.screen.grab_encoded(digest)
+            except Exception:
+                log.exception("Screen capture failed")
+                frame = None
+                await asyncio.sleep(1)
+            cursor = self.cursor_state()
+            for box in list(self.clients.values()):
+                if frame:
+                    box.put_frame(frame)
+                if cursor:
+                    self.send_cursor(box, cursor)
+            if frame:
+                self.last_frame = frame
+            await asyncio.sleep(max(0, interval - (time.perf_counter() - started)))
+        self.broadcaster = None
+        self._update_awake()
+
+    def _update_awake(self):
+        winput.keep_awake(system=self.cfg["keep_awake"], display=bool(self.clients))
+
+    async def _sender(self, ws, box):
+        try:
+            while not ws.closed:
+                await box.ready.wait()
+                box.ready.clear()
+                cursor, box.cursor = box.cursor, None
+                frame, box.frame = box.frame, None
+                notes, box.notes = box.notes, []
+                for note in notes:
+                    await ws.send_str(note)
+                if cursor:
+                    await ws.send_str(cursor)
+                if frame:
+                    await ws.send_bytes(frame)
+        except (ConnectionError, RuntimeError):
+            pass  # phone went away; the main handler cleans up
+
+    async def websocket(self, request):
+        if not self.logged_in(request) or not self.same_origin(request):
+            raise web.HTTPForbidden()
+        # No compression: the frames are JPEGs already (and it only costs CPU).
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024, compress=False)
+        await ws.prepare(request)
+        log.info("Phone connected from %s", self.client_ip(request))
+
+        box = Outbox()
+        if self.last_frame:
+            box.put_frame(self.last_frame)
+        cursor = self.cursor_state()
+        if cursor:
+            self.send_cursor(box, cursor)
+        self.clients[ws] = box
+        self._update_awake()
+        if self.broadcaster is None:
+            self.broadcaster = asyncio.create_task(self.broadcast_loop())
+        sender = asyncio.create_task(self._sender(ws, box))
+
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                if not self.logged_in(request):
+                    break  # password changed or login expired mid-connection
+                try:
+                    m = json.loads(msg.data)
+                    self.handle_input(m, box)
+                    if "q" in m:
+                        box.seq = int(m["q"])
+                except Exception:
+                    log.exception("Bad input message")
+        finally:
+            sender.cancel()
+            self.clients.pop(ws, None)
+            self._update_awake()
+            log.info("Phone disconnected")
+        return ws
+
+    def switch_window(self, step):
+        """Next app button: go through every open window in a fixed order (Alt+Tab only ever
+        flips between the last two). The order restarts from most-recent-first after a
+        minute without presses."""
+        wins = winput.app_windows()
+        if time.time() - self._win_used > 60:
+            self._win_order = []
+        self._win_used = time.time()
+        order = [h for h in self._win_order if h in wins] + [h for h in wins if h not in self._win_order]
+        self._win_order = order
+        if not order:
+            return "No open windows"
+        fg = winput.foreground_window()
+        i = order.index(fg) if fg in order else -1
+        target = order[(i + step) % len(order)]
+        ok, moved = winput.activate_window(target)
+        title = winput.window_title(target) or "window"
+        pos = f"{order.index(target) + 1}/{len(order)}"
+        log.info("Switched to window %s (%s)%s", pos, "ok" if ok else "blocked",
+                 ", moved to main screen" if moved else "")
+        return f"{pos}  {title}" if ok else f"Couldn't switch to {title}"
+
+    def handle_input(self, m, box=None):
+        t = m.get("t")
+        # Touch mode sends a position with every action; trackpad mode leaves it out
+        # and acts wherever the pointer already is.
+        if t in ("move", "click", "down", "up", "wheel") and "x" in m:
+            x, y = self.screen.to_screen(m.get("x", 0), m.get("y", 0))
+            winput.move(x, y)
+        b = m.get("b", "left")
+        if t == "moveby":
+            self.screen.move_by(float(m.get("dx", 0)), float(m.get("dy", 0)))  # pixels
+        elif t == "click":
+            winput.click(b, m.get("n", 1))
+        elif t == "down":
+            winput.button(b, True)
+        elif t == "up":
+            winput.button(b, False)
+        elif t == "wheel":
+            winput.wheel(int(m.get("dy", 0)), int(m.get("dx", 0)))
+        elif t == "text":
+            winput.type_text(str(m.get("s", ""))[:2000])
+        elif t == "key":
+            winput.combo([str(k).lower() for k in m.get("keys", [])][:4])
+        elif t == "hello":
+            # Screen numbers from the phone (helps when a phone browser zooms the page).
+            keys = ("sw", "sh", "iw", "ih", "cw", "vw", "vh", "vs", "dpr", "k")
+            info = {k: m[k] for k in keys if isinstance(m.get(k), (int, float))}
+            log.debug("Phone screen: %s", info)
+        elif t == "window":
+            note = self.switch_window(-1 if m.get("dir") == -1 else 1)
+            if box:
+                box.put_note(note)
+
+
+@web.middleware
+async def security_headers(request, handler):
+    resp = await handler(request)
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return resp
+
+
+STATIC_FILES = {
+    "app.js": None,
+    "style.css": None,
+    "manifest.webmanifest": "application/manifest+json",
+    "icon-180.png": None,
+    "icon-192.png": None,
+    "icon-512.png": None,
+}
+
+
+def static_file(name, content_type):
+    async def handler(request):
+        resp = web.FileResponse(STATIC_DIR / name, headers={"Cache-Control": "no-cache"})
+        if content_type:
+            resp.content_type = content_type
+        return resp
+    return handler
+
+
+async def run(cfg, config_path, open_browser):
+    winput.make_dpi_aware()
+    winput.keep_awake(system=cfg["keep_awake"], display=False)
+    desk = PocketDesk(cfg, config_path)
+
+    app = web.Application(middlewares=[security_headers], client_max_size=16 * 1024)
+    if cfg.get("dev_phone_view"):     # testing only: a browser on this PC sees the phone pages
+        app["dev_phone_view"] = True
+    app.router.add_get("/", desk.index)
+    app.router.add_get("/api/state", desk.state)
+    app.router.add_post("/setup", desk.setup)
+    app.router.add_post("/login", desk.login)
+    app.router.add_get("/logout", desk.logout)
+    app.router.add_get("/ws", desk.websocket)
+    for name, ctype in STATIC_FILES.items():
+        app.router.add_get("/" + name, static_file(name, ctype))
+
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+
+    async def listen(host):
+        await web.TCPSite(runner, host, cfg["port"]).start()
+        log.info("Listening on http://%s:%d", host, cfg["port"])
+
+    tailscale_task = None             # kept here so the task isn't garbage-collected
+    if cfg["bind"] == "tailscale":
+        # This PC right away, so the setup page works even before Tailscale is connected;
+        # the Tailscale address (what phones use) as soon as it is.
+        await listen("127.0.0.1")
+
+        async def listen_on_tailscale():
+            await listen(await wait_for_tailscale_ip())
+
+        tailscale_task = asyncio.create_task(listen_on_tailscale())
+    else:
+        for host in fixed_hosts(cfg["bind"]):
+            await listen(host)
+
+    if open_browser or not cfg.get("password"):
+        webbrowser.open(f"http://127.0.0.1:{cfg['port']}/")
+    await asyncio.Event().wait()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Pocket Desk")
+    ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    ap.add_argument("--open", action="store_true", help="open the setup page on this PC")
+    args = ap.parse_args()
+
+    handlers = [logging.FileHandler(APP_DIR / "pocket-desk.log", encoding="utf-8")]
+    if sys.stdout is not None:  # pythonw has no console
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(levelname)s %(message)s")
+
+    cfg = load_config(args.config)
+    try:
+        asyncio.run(run(cfg, args.config, args.open))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

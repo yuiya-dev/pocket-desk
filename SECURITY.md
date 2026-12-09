@@ -1,0 +1,21 @@
+# Security
+
+Pocket Desk gives full mouse and keyboard control of a PC, so security reports are very welcome.
+
+## Reporting a problem
+
+Please **don't** open a public issue for a security problem. Use GitHub's private reporting
+instead: the repository's **Security** tab → **Report a vulnerability**. Include what you
+found, how to reproduce it, and what an attacker could do with it.
+
+## What Pocket Desk relies on
+
+- It's meant to be reached only through [Tailscale](https://tailscale.com): by default it
+  listens on `127.0.0.1` and the PC's Tailscale address only, and traffic is plain HTTP
+  inside Tailscale's encrypted tunnel. Exposing it on a LAN or the internet is unsupported.
+- Access needs the password set on the PC (stored as a PBKDF2-SHA256 hash). Logins are
+  HMAC-signed cookies; 5 wrong passwords from one address lock it out for 5 minutes.
+- The password can only be set or changed from a browser on the PC itself.
+
+Issues in those areas, or anything that lets someone control the PC without the password,
+are the most important to report.

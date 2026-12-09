@@ -1,0 +1,10 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Your own settings and password hash - never commit
+config.json
+
+# Logs
+*.log

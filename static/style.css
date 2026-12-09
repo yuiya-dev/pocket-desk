@@ -1,0 +1,140 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #111418; color: #e8eaed;
+  font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+
+/* login */
+body.login { display: grid; place-items: center; padding: 24px; }
+body.login form { width: 100%; max-width: 320px; display: grid; gap: 12px; }
+body.login h1 { margin: 0 0 8px; font-size: 22px; font-weight: 600; text-align: center; }
+body.login input, body.login button { font: inherit; padding: 12px 14px; border-radius: 10px;
+  border: 1px solid #2c323a; background: #1a1f25; color: inherit; }
+body.login button { background: #3b82f6; border-color: #3b82f6; color: #fff; font-weight: 600; }
+#err { min-height: 1.4em; margin: 0; color: #f87171; text-align: center; }
+
+/* desk */
+/* The page is pinned to the visible area by app.js (left/top/width/height follow the
+   browser's visual viewport); these are the starting values. */
+/* --k is how far the browser has zoomed the page (1 = not zoomed). Sizes on the desk page are
+   divided by it, so buttons and panels stay their normal size even if the page gets zoomed. */
+body.desk { --k: 1; display: flex; flex-direction: column; overflow: hidden; position: fixed;
+  left: 0; top: 0; width: 100%; height: 100dvh; user-select: none; -webkit-user-select: none;
+  font-size: calc(15px / var(--k)); }
+/* No browser panning or zooming anywhere on the desk page; the toolbar only scrolls sideways.
+   (touch-action isn't inherited, so it has to be on every element.) */
+body.desk, body.desk * { touch-action: none; }
+#bar, #bar > * { touch-action: pan-x; }
+#stage { position: relative; flex: 1; overflow: hidden; background: #000; }
+#screen { position: absolute; left: 0; top: 0; transform-origin: 0 0; image-rendering: auto; }
+#status { position: absolute; left: 50%; top: calc(12px / var(--k)); transform: translateX(-50%);
+  padding: calc(6px / var(--k)) calc(12px / var(--k)); border-radius: 999px; background: rgba(0,0,0,.7);
+  font-size: calc(13px / var(--k));
+  pointer-events: none; transition: opacity .3s; }
+#status.hidden { opacity: 0; }
+#bar { display: flex; gap: calc(6px / var(--k)); padding: calc(8px / var(--k));
+  padding-bottom: max(calc(8px / var(--k)), env(safe-area-inset-bottom));
+  overflow-x: auto; background: #1a1f25; border-top: 1px solid #2c323a;
+  touch-action: pan-x; scrollbar-width: none; }
+#bar::-webkit-scrollbar { display: none; }
+#bar button, #bar .btn { flex: none; font: inherit; font-size: calc(14px / var(--k));
+  padding: calc(9px / var(--k)) calc(12px / var(--k)); border-radius: calc(8px / var(--k)); border: 1px solid #2c323a; background: #232930; color: inherit;
+  text-decoration: none; }
+#bar button:active { background: #3b82f6; }
+#bar button.on { background: #3b82f6; border-color: #3b82f6; }
+#kbd { position: absolute; left: 0; top: 0; width: 1px; height: 1px; opacity: 0;
+  border: 0; padding: 0; font-size: 16px; /* 16px stops iOS zooming on focus */ }
+
+/* iPhone home-screen app: keep content clear of the status bar / notch */
+body.desk { padding-top: env(safe-area-inset-top); }
+body.login { padding-top: max(24px, env(safe-area-inset-top)); }
+
+/* PC setup page */
+body.setup { min-height: 100%; display: grid; place-items: start center; padding: 48px 20px; }
+body.setup main { width: 100%; max-width: 560px; display: grid; gap: 20px; }
+body.setup header { display: flex; gap: 14px; align-items: center; }
+body.setup header img { border-radius: 14px; }
+body.setup h1 { margin: 0; font-size: 24px; font-weight: 650; }
+body.setup h2 { margin: 0 0 6px; font-size: 17px; font-weight: 600; }
+body.setup .sub, body.setup .hint { margin: 0; color: #9aa4b2; }
+body.setup .card { background: #1a1f25; border: 1px solid #2c323a; border-radius: 14px; padding: 20px; }
+body.setup form { display: grid; gap: 10px; margin-top: 12px; }
+body.setup input, body.setup form button { font: inherit; padding: 11px 13px; border-radius: 10px;
+  border: 1px solid #2c323a; background: #111418; color: inherit; }
+body.setup form button { background: #3b82f6; border-color: #3b82f6; color: #fff; font-weight: 600; cursor: pointer; }
+body.setup form button:disabled { opacity: .6; }
+body.setup .err { min-height: 1.4em; margin: 0; color: #f87171; }
+body.setup .phone { display: flex; gap: 20px; align-items: flex-start; flex-wrap: wrap; margin-top: 10px; }
+body.setup .qr { background: #fff; border-radius: 10px; padding: 6px; line-height: 0; }
+body.setup .qr svg { width: 168px; height: 168px; }
+body.setup ol { margin: 0; padding-left: 20px; flex: 1; min-width: 220px; display: grid; gap: 8px; }
+body.setup a { color: #7cb0ff; word-break: break-all; }
+body.setup .status { margin: 14px 0 0; color: #4ade80; min-height: 1.4em; }
+body.setup .link { background: none; border: 0; color: #9aa4b2; padding: 0; font: inherit;
+  text-decoration: underline; cursor: pointer; }
+
+/* PC pointer drawn on the phone (the screen capture doesn't include it) */
+#cursor { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 2; line-height: 0;
+  filter: drop-shadow(0 1px 1.5px rgba(0,0,0,.6)); will-change: transform; }
+#cursor svg { width: calc(22px / var(--k)); height: calc(22px / var(--k)); }
+#status { z-index: 3; max-width: 92%; text-align: center; white-space: normal; line-height: 1.35; }
+
+/* trackpad speed panel (sits just above the toolbar) */
+#speed-panel { position: absolute; left: 50%; transform: translateX(-50%); z-index: 5;
+  width: min(calc(420px / var(--k)), calc(100% - 24px / var(--k)));
+  padding: calc(14px / var(--k)) calc(16px / var(--k)); border-radius: calc(14px / var(--k));
+  background: #1a1f25; border: 1px solid #2c323a; box-shadow: 0 8px 30px rgba(0,0,0,.5);
+  display: grid; gap: calc(12px / var(--k)); touch-action: none; }
+#speed-panel[hidden] { display: none; }
+#speed-panel label { font-size: calc(15px / var(--k)); }
+#speed-panel .speed-row { display: flex; align-items: center; gap: calc(10px / var(--k)); color: #9aa4b2;
+  font-size: calc(13px / var(--k)); }
+#speed-panel input[type=range] { flex: 1; height: calc(32px / var(--k)); accent-color: #3b82f6; }
+#speed-panel button { flex: 1; font: inherit; font-size: calc(15px / var(--k)); padding: calc(9px / var(--k));
+  border-radius: calc(8px / var(--k));
+  border: 1px solid #2c323a; background: #232930; color: inherit; }
+#speed-panel button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+
+/* one-finger scroll strip on the right edge */
+#scrollstrip { position: absolute; top: 0; right: 0; bottom: 0; width: calc(34px / var(--k)); z-index: 2;
+  display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+  padding: calc(10px / var(--k)) 0; background: linear-gradient(to left, rgba(17,20,24,.55), rgba(17,20,24,0));
+  color: rgba(255,255,255,.75); font-size: calc(10px / var(--k)); touch-action: none; }
+#scrollstrip i { flex: 1; width: calc(4px / var(--k)); margin: calc(8px / var(--k)) 0; border-radius: 2px; background: rgba(255,255,255,.38); }
+#scrollstrip.active { background: linear-gradient(to left, rgba(59,130,246,.45), rgba(59,130,246,0)); }
+#scrollstrip.active i { background: rgba(255,255,255,.6); }
+
+/* toolbar order card (long-press a toolbar button) */
+#bar { position: relative; }
+#bar > * { -webkit-touch-callout: none; }
+#bar > [hidden] { display: none !important; }
+#order-card { position: absolute; left: 50%; transform: translateX(-50%); z-index: 5;
+  width: min(calc(380px / var(--k)), calc(100% - 24px / var(--k)));
+  display: flex; flex-direction: column; gap: calc(10px / var(--k));
+  padding: calc(14px / var(--k)) calc(14px / var(--k)) calc(12px / var(--k));
+  border-radius: calc(14px / var(--k)); background: #1a1f25; border: 1px solid #2c323a;
+  box-shadow: 0 8px 30px rgba(0,0,0,.5); }
+#order-card[hidden] { display: none; }
+#order-card h2 { margin: 0; font-size: calc(16px / var(--k)); font-weight: 600; }
+#order-card p { margin: calc(2px / var(--k)) 0 0; font-size: calc(12.5px / var(--k)); color: #9aa4b2; }
+#order-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; min-height: 0; flex: 1 1 auto;
+  border-top: 1px solid #2c323a; border-bottom: 1px solid #2c323a; overscroll-behavior: contain; }
+#order-list, #order-list * { touch-action: pan-y; }
+#order-list li { display: flex; align-items: center; gap: calc(6px / var(--k));
+  padding: calc(6px / var(--k)) calc(2px / var(--k)); border-bottom: 1px solid #232930; }
+#order-list li:last-child { border-bottom: 0; }
+#order-list li span { flex: 1; min-width: 0; font-size: calc(15px / var(--k));
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#order-list button, #order-card .order-actions button { font: inherit; color: #e8eaed; background: #232930;
+  border: 1px solid #2c323a; border-radius: calc(8px / var(--k)); }
+#order-list button { flex: none; width: calc(42px / var(--k)); height: calc(36px / var(--k));
+  padding: 0; font-size: calc(17px / var(--k)); }
+#order-list button:disabled { opacity: .3; }
+#order-list button.vis { width: auto; min-width: calc(54px / var(--k)); padding: 0 calc(10px / var(--k));
+  font-size: calc(13px / var(--k)); }
+#order-list button.vis.show { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+#order-list li.off span { color: #6b7380; text-decoration: line-through; }
+#order-list button:active:not(:disabled) { background: #3b82f6; border-color: #3b82f6; }
+#order-list li.flash { animation: pd-flash 1s ease-out; }
+@keyframes pd-flash { from { background: rgba(59,130,246,.35); } to { background: transparent; } }
+#order-card .order-actions { display: flex; gap: calc(10px / var(--k)); }
+#order-card .order-actions button { flex: 1; padding: calc(9px / var(--k)); font-size: calc(15px / var(--k)); }
+#order-card .order-actions button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; font-weight: 600; }

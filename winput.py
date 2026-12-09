@@ -1,0 +1,328 @@
+"""Windows mouse and keyboard control through SendInput (ctypes, no extra packages)."""
+
+import ctypes
+from ctypes import wintypes
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x1000
+
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+
+ULONG_PTR = ctypes.c_size_t
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+user32.SendInput.restype = wintypes.UINT
+user32.SetCursorPos.argtypes = (ctypes.c_int, ctypes.c_int)
+
+# Named keys the phone can send. Values are Windows virtual-key codes.
+VK = {
+    "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "shift": 0x10, "ctrl": 0x11,
+    "alt": 0x12, "pause": 0x13, "capslock": 0x14, "esc": 0x1B, "space": 0x20,
+    "pageup": 0x21, "pagedown": 0x22, "end": 0x23, "home": 0x24,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "printscreen": 0x2C, "insert": 0x2D, "delete": 0x2E, "win": 0x5B,
+    "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74, "f6": 0x75,
+    "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
+}
+for _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+    VK[_c] = ord(_c.upper())
+
+# These need the "extended key" flag or Windows treats them as numpad keys.
+EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B}
+
+BUTTONS = {
+    "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+}
+
+
+def _send(*inputs):
+    arr = (INPUT * len(inputs))(*inputs)
+    user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+
+
+def _mouse(flags, data=0):
+    inp = INPUT(type=INPUT_MOUSE)
+    inp.mi = MOUSEINPUT(0, 0, ctypes.c_ulong(data & 0xFFFFFFFF).value, flags, 0, 0)
+    return inp
+
+
+def _key(vk=0, scan=0, flags=0):
+    inp = INPUT(type=INPUT_KEYBOARD)
+    inp.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
+    return inp
+
+
+def move(x, y):
+    user32.SetCursorPos(int(x), int(y))
+
+
+def cursor_pos():
+    pt = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    return pt.x, pt.y
+
+
+def button(name, down):
+    flags = BUTTONS.get(name)
+    if flags is None:
+        return
+    _send(_mouse(flags[0] if down else flags[1]))
+
+
+def click(name, count=1):
+    flags = BUTTONS.get(name)
+    if flags is None:
+        return
+    for _ in range(max(1, min(int(count), 3))):
+        _send(_mouse(flags[0]), _mouse(flags[1]))
+
+
+def wheel(dy=0, dx=0):
+    # Positive dy scrolls up (Windows convention, 120 = one notch).
+    if dy:
+        _send(_mouse(MOUSEEVENTF_WHEEL, int(dy)))
+    if dx:
+        _send(_mouse(MOUSEEVENTF_HWHEEL, int(dx)))
+
+
+def type_text(text):
+    """Type any Unicode text (works for Chinese, emoji, etc.)."""
+    events = []
+    for ch in text:
+        if ch == "\n":
+            events += [_key(VK["enter"]), _key(VK["enter"], flags=KEYEVENTF_KEYUP)]
+            continue
+        units = ch.encode("utf-16-le")
+        for i in range(0, len(units), 2):
+            code = int.from_bytes(units[i:i + 2], "little")
+            events.append(_key(scan=code, flags=KEYEVENTF_UNICODE))
+            events.append(_key(scan=code, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+    if events:
+        _send(*events)
+
+
+def combo(names):
+    """Press keys in order, release in reverse, e.g. ["ctrl", "c"]."""
+    codes = [VK[n] for n in names if n in VK]
+    if not codes:
+        return
+    down = [_key(c, flags=KEYEVENTF_EXTENDEDKEY if c in EXTENDED else 0) for c in codes]
+    up = [
+        _key(c, flags=KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if c in EXTENDED else 0))
+        for c in reversed(codes)
+    ]
+    _send(*down, *up)
+
+
+# --- process settings -------------------------------------------------------
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+
+
+def make_dpi_aware():
+    """So screen capture and cursor positions use real pixels on scaled displays."""
+    try:
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # per-monitor v2
+    except Exception:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            user32.SetProcessDPIAware()
+
+
+def keep_awake(system, display):
+    """Stop Windows sleeping (system) and turning the screen off (display)."""
+    flags = ES_CONTINUOUS
+    if system:
+        flags |= ES_SYSTEM_REQUIRED
+    if display:
+        flags |= ES_DISPLAY_REQUIRED
+    kernel32.SetThreadExecutionState(flags)
+
+
+# --- switching between app windows ----------------------------------------------
+
+dwmapi = ctypes.WinDLL("dwmapi")
+
+GW_OWNER = 4
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+DWMWA_CLOAKED = 14
+SW_RESTORE = 9
+SW_MAXIMIZE = 3
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+MONITOR_DEFAULTTOPRIMARY = 1
+MONITOR_DEFAULTTONEAREST = 2
+MOUSEEVENTF_MOVE = 0x0001
+VK_MENU = 0x12
+SKIP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.EnumWindows.argtypes = (WNDENUMPROC, wintypes.LPARAM)
+user32.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+user32.GetWindow.restype = wintypes.HWND
+user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
+user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+user32.IsIconic.argtypes = (wintypes.HWND,)
+user32.IsZoomed.argtypes = (wintypes.HWND,)
+user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+user32.BringWindowToTop.argtypes = (wintypes.HWND,)
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, wintypes.UINT)
+user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
+user32.MonitorFromPoint.restype = wintypes.HMONITOR
+dwmapi.DwmGetWindowAttribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MONITORINFO))
+
+
+def window_title(hwnd):
+    n = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(n + 1)
+    user32.GetWindowTextW(hwnd, buf, n + 1)
+    return buf.value
+
+
+def _class_name(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def _cloaked(hwnd):
+    # Hidden-but-"visible" windows: suspended Store apps, other virtual desktops.
+    val = ctypes.c_int(0)
+    dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(val), ctypes.sizeof(val))
+    return val.value != 0
+
+
+def app_windows():
+    """The windows Alt+Tab would show, most recently used first."""
+    found = []
+
+    def visit(hwnd, _):
+        if (user32.IsWindowVisible(hwnd) and not user32.GetWindow(hwnd, GW_OWNER)
+                and user32.GetWindowTextLengthW(hwnd) > 0):
+            ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if (not ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) and not _cloaked(hwnd)
+                    and _class_name(hwnd) not in SKIP_CLASSES):
+                found.append(hwnd)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(visit), 0)
+    return found
+
+
+def foreground_window():
+    return user32.GetForegroundWindow()
+
+
+def _move_to_main_monitor(hwnd):
+    """Pocket Desk only shows the main monitor, so bring a window from another screen over."""
+    main = user32.MonitorFromPoint(wintypes.POINT(0, 0), MONITOR_DEFAULTTOPRIMARY)
+    if user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == main:
+        return False
+    was_max = user32.IsZoomed(hwnd)
+    if was_max:
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    user32.GetMonitorInfoW(main, ctypes.byref(info))
+    work = info.rcWork
+    r = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    ww, wh = work.right - work.left, work.bottom - work.top
+    w, h = min(r.right - r.left, ww), min(r.bottom - r.top, wh)
+    user32.SetWindowPos(hwnd, None, work.left + (ww - w) // 2, work.top + (wh - h) // 2, w, h,
+                        SWP_NOZORDER | SWP_NOACTIVATE)
+    if was_max:
+        user32.ShowWindow(hwnd, SW_MAXIMIZE)
+    return True
+
+
+def activate_window(hwnd):
+    """Bring a window to the front on the main monitor, restoring it if minimized."""
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    moved = _move_to_main_monitor(hwnd)
+    # Windows only lets the program that sent the latest input switch windows; a zero-size
+    # mouse move makes that us without touching anything on screen.
+    _send(_mouse(MOUSEEVENTF_MOVE))
+    ok = user32.SetForegroundWindow(hwnd)
+    if not ok:
+        _send(_key(VK_MENU), _key(VK_MENU, flags=KEYEVENTF_KEYUP))
+        ok = user32.SetForegroundWindow(hwnd)
+    user32.BringWindowToTop(hwnd)
+    return bool(ok), moved

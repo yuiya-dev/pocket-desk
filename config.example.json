@@ -1,0 +1,9 @@
+{
+  "port": 8765,
+  "bind": "tailscale",
+  "fps": 15,
+  "jpeg_quality": 60,
+  "max_width": 1280,
+  "keep_awake": true,
+  "session_days": 30
+}
