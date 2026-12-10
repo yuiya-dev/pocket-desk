@@ -6,7 +6,8 @@
 // Both: two-finger drag = scroll, pinch = zoom, 🔍 cycles zoom and follows the pointer.
 // From a laptop or desktop browser, a mouse or touchpad points straight at the picture and
 // the keyboard types on the PC (see "mouse and touchpad" and "a laptop's own keyboard").
-// Text copied on either side can be pasted on the other (see "clipboard").
+// Text copied on either side can be pasted on the other (see "clipboard"), and the PC's sound
+// can play here (see "sound").
 "use strict";
 
 const stage = document.getElementById("stage");
@@ -38,7 +39,7 @@ function setStatus(text, ms) {
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws`);
-  ws.binaryType = "blob";
+  ws.binaryType = "arraybuffer";
   let opened = false;
   ws.onopen = () => {
     opened = true; failures = 0;
@@ -48,14 +49,16 @@ function connect() {
            vh: vv ? r(vv.height) : 0, vs: vv ? r(vv.scale) : 0, dpr: devicePixelRatio, k: r(pageK) });
     if (/onnecting/.test(statusEl.textContent)) setStatus("Live", 1200);
     if (!clipCard.hidden) send({ t: "clipget" });   // the card opened while offline
+    if (sound.on) send({ t: "sound", on: true });
   };
   ws.onmessage = async (e) => {
     if (typeof e.data === "string") {
       try { onText(JSON.parse(e.data)); } catch { /* ignore */ }
       return;
     }
+    if (new Uint8Array(e.data, 0, 1)[0] === 1) { playSound(e.data); return; }   // (a frame starts 0xFF)
     try {
-      const bmp = await createImageBitmap(e.data);
+      const bmp = await createImageBitmap(new Blob([e.data], { type: "image/jpeg" }));
       if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
         canvas.width = bmp.width; canvas.height = bmp.height; fitNow(); restoreZoom();
       }
@@ -89,6 +92,7 @@ function onText(m) {
   if (m.t === "note") { setStatus(m.s, 1800); return; }
   if (m.t === "clip") { onClip(m); return; }
   if (m.t === "screens") { onScreens(m); return; }
+  if (m.t === "sound") { onSound(m); return; }
   if (m.t !== "cursor") return;
   cur.w = m.w || cur.w; cur.h = m.h || cur.h;
   if (m.q !== undefined && m.q < seq) return;
@@ -625,6 +629,7 @@ document.getElementById("bar").addEventListener("click", (e) => {
   else if (btn.dataset.act === "kbd") toggleKeyboard();
   else if (btn.dataset.act === "clip") toggleClipCard();
   else if (btn.dataset.act === "files") pickFiles();
+  else if (btn.dataset.act === "sound") toggleSound();
 });
 
 // ---------- the PC's screens ----------
@@ -636,6 +641,85 @@ function onScreens(m) {
   screenBtn.textContent = `🖥 ${m.i + 1}/${m.n}`;
   screenBtn.title = m.label ? `${m.label}. Tap for the next screen` : "Show the PC's next screen";
 }
+
+// ---------- sound ----------
+// 🔇 Sound plays the PC's sound here (off until tapped: browsers only start sound from a tap
+// or key press, and it uses about 0.8 Mbit/s). While something plays, the PC sends 24 kHz
+// stereo pieces of ~40 ms; each is queued a little ahead of time, so one arriving late
+// doesn't cut out. A late one mid-sound makes the queue a bit longer from then on.
+const soundBtn = document.querySelector('[data-act="sound"]');
+const sound = { on: false, ctx: null, next: 0, lead: 0.15, rate: 24000, last: 0 };
+function showSoundButton() {
+  soundBtn.textContent = sound.on ? "🔊 Sound" : "🔇 Sound";
+  soundBtn.classList.toggle("on", sound.on);
+  soundBtn.title = sound.on ? "Playing the PC's sound here: tap to stop" : "Play the PC's sound here";
+}
+// Must run inside a tap or key press.
+function startSoundHere() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return false;
+  if (!sound.ctx) {
+    try { sound.ctx = new AC({ sampleRate: 24000, latencyHint: "interactive" }); }
+    catch { sound.ctx = new AC(); }       // (a browser that won't run at 24 kHz resamples)
+  }
+  // iPhone: play like a media app, not like a game (which the silent switch mutes).
+  try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch { /* older iOS */ }
+  sound.ctx.resume().catch(() => {});
+  const blip = sound.ctx.createBufferSource();           // a silent start unlocks iOS playback
+  blip.buffer = sound.ctx.createBuffer(1, 1, sound.ctx.sampleRate);
+  blip.connect(sound.ctx.destination); blip.start();
+  return true;
+}
+function toggleSound(on = !sound.on, quiet = false) {
+  if (on && !startSoundHere()) { setStatus("This browser can't play sound", 2500); return; }
+  sound.on = on; sound.next = 0;
+  localStorage.setItem("pdSound", on ? "1" : "");
+  if (!on && sound.ctx) sound.ctx.suspend().catch(() => {});
+  send({ t: "sound", on });
+  showSoundButton();
+  if (!quiet) setStatus(on ? "🔊 Playing the PC's sound here" : "🔇 Sound off", 1600);
+}
+function onSound(m) {
+  if (m.rate) sound.rate = m.rate;
+  if (m.error && sound.on) setStatus(`🔇 ${m.error}`, 4000);
+}
+function playSound(buf) {
+  const ctx = sound.ctx;
+  if (!sound.on || !ctx || ctx.state !== "running") return;
+  const pcm = new Int16Array(buf, 2), frames = pcm.length >> 1;
+  if (!frames) return;
+  const piece = ctx.createBuffer(2, frames, sound.rate);
+  const L = piece.getChannelData(0), R = piece.getChannelData(1);
+  for (let i = 0, j = 0; i < frames; i++, j += 2) { L[i] = pcm[j] / 32768; R[i] = pcm[j + 1] / 32768; }
+  const now = ctx.currentTime, wall = performance.now();
+  if (sound.next < now) {
+    // Ran dry. After a pause in the sound that's normal (and a chance to shorten the queue
+    // again); mid-sound it means the network was late, so queue a little more.
+    if (wall - sound.last < 250) sound.lead = Math.min(0.5, sound.lead + 0.05);
+    else sound.lead = Math.max(0.15, sound.lead - 0.05);
+    sound.next = now + sound.lead;
+  } else if (sound.next > now + sound.lead + 0.4) {
+    return;                                  // a burst after a stall: skip one to catch up
+  }
+  sound.last = wall;
+  const src = ctx.createBufferSource();
+  src.buffer = piece; src.connect(ctx.destination); src.start(sound.next);
+  sound.next += piece.duration;
+}
+// Sound was on before this page was (re)loaded: back on at the first tap or key press.
+if (localStorage.getItem("pdSound")) {
+  const resume = (e) => {
+    for (const t of ["pointerup", "keydown"]) document.removeEventListener(t, resume, true);
+    // (A tap on 🔇 Sound itself turns it on by its own click.)
+    if (!sound.on && !(e.target.closest && e.target.closest('[data-act="sound"]'))) toggleSound(true, true);
+  };
+  for (const t of ["pointerup", "keydown"]) document.addEventListener(t, resume, true);
+}
+// Coming back to the page (the phone was locked, say): the browser may have paused sound.
+document.addEventListener("pointerup", () => {
+  if (sound.on && sound.ctx && sound.ctx.state !== "running") sound.ctx.resume().catch(() => {});
+}, true);
+showSoundButton();
 
 // ---------- toolbar order card ----------
 // Long-press any toolbar button: a card lists the buttons in toolbar order (top of the list =
@@ -684,7 +768,7 @@ applyHidden();
 
 // Names in the card for buttons whose label is only a symbol or changes.
 const NAMES = { mode: "🖱 Trackpad / Touch", speed: "🎚 Speed", zoom: "🔍 Zoom", kbd: "⌨ Keyboard", clip: "📋 Clipboard", files: "📁 Send files",
-  screen: "🖥 Next screen (if the PC has two or more)",
+  screen: "🖥 Next screen (if the PC has two or more)", sound: "🔊 Sound",
   backspace: "⌫ Backspace", left: "← Left arrow", up: "↑ Up arrow", down: "↓ Down arrow",
   right: "→ Right arrow", "alt,f4": "Close window", logout: "Log out" };
 const itemName = (el) => NAMES[el.dataset.id] || el.textContent.trim();

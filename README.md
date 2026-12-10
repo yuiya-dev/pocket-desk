@@ -16,6 +16,7 @@ to your phone and turns your touches into mouse and keyboard input.
   Pictures copied on the PC (screenshots) come over too.
 - **File transfer**: download files you copy on the PC; send files to the PC by picking them,
   dropping them on the page or pasting them.
+- **Sound**: hear what the PC plays, on your phone or laptop.
 - Add it to your Home Screen and it runs full-screen like an app.
 - Reachable only from your own Tailscale network, behind a password.
 
@@ -120,6 +121,7 @@ The first toolbar button switches between **🖱 Trackpad** (default, precise) a
 - **⌨**: the phone keyboard, typing on the PC.
 - **📋**: the clipboard card (see [Clipboard](#clipboard)).
 - **📁**: send files to the PC (see [Files](#files)).
+- **🔇 Sound**: plays the PC's sound here (see [Sound](#sound)).
 - Enter, ⌫, Esc, Tab, arrows, Copy, Paste, Undo, Win, Close (Alt+F4), Log out.
 
 **Customize it:** long-press any toolbar button to open **Toolbar order**. The list runs top to
@@ -233,6 +235,23 @@ Good to know:
 - Empty folders inside a dropped folder aren't sent. Files copied in other apps (attachments
   in Outlook, say) aren't real files on disk, so they aren't offered for download.
 
+## Sound
+
+Tap **🔇 Sound** and it turns to **🔊 Sound**: whatever the PC plays (a video, a call,
+notification sounds) plays on your phone or laptop too, about 0.15 seconds behind. Tap it again
+to stop.
+
+- It's off until you tap it, because browsers only start sound from a tap or a key press.
+  Once on, it stays on: after a refresh it starts again at your first tap.
+- It uses about 0.8 Mbit/s while something plays, and nothing while the PC is quiet.
+- The PC's own speakers keep playing too. Turn the PC's volume down if you don't want it heard
+  in the room (whether that also quiets the sound on your phone depends on the PC's sound
+  driver).
+- It follows the PC's speakers or headphones: plug in headphones and the sound comes from those.
+- The PC records its sound only while a phone or laptop has it on, sends it only to those, and
+  never saves it.
+- Nothing on an iPhone? Check the silent switch: some iOS versions mute web pages while it's on.
+
 ## Settings
 
 `config.json` is created next to `pocket_desk.py` on first run (from `config.example.json`).
@@ -297,7 +316,6 @@ installed; remove them in **Settings → Apps** if you don't need them.
 ## Limits
 
 - Windows only. Shows one screen at a time (🖥 switches).
-- No sound.
 - Keep the PC unlocked: the lock screen and UAC prompts can't be controlled.
 
 ## Development
@@ -315,7 +333,8 @@ instead of the setup page, which makes it easy to test the phone UI on the deskt
 | File | What it does |
 |---|---|
 | `pocket_desk.py` | Web server: login, setup page, screen streaming, input handling |
-| `winput.py` | Windows mouse/keyboard input and window switching (ctypes, no extra packages) |
+| `winput.py` | Windows mouse/keyboard input, window switching, screens, clipboard (ctypes, no extra packages) |
+| `wsound.py` | The PC's sound for phones and laptops (Windows loopback recording, ctypes) |
 | `static/` | Phone page (`index.html`, `app.js`, `style.css`), login and setup pages, icons |
 | `install.ps1` | One-line installer: downloads the latest version, then runs `setup.ps1` |
 | `setup.ps1` | Install / update / uninstall (Python and Tailscale if missing, virtual environment, auto-start task) |

@@ -7,6 +7,7 @@ phone address shown there (this PC's Tailscale address) in the phone's browser.
 
 import argparse
 import asyncio
+import collections
 import concurrent.futures
 import hashlib
 import hmac
@@ -34,6 +35,7 @@ from aiohttp import WSMsgType, web
 from PIL import Image
 
 import winput
+import wsound
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
@@ -65,6 +67,8 @@ OFFER_GRACE = 1800            # files copied on the PC stay downloadable 30 min 
 SCAN_LIMIT = 20_000           # files counted (for the size shown) in a copied folder
 PASTE_DIR = Path(tempfile.gettempdir()) / "Pocket Desk pastes"   # files pasted with Ctrl+V
 BATCH_ID = re.compile(r"[A-Za-z0-9_-]{8,40}")
+SOUND_HEADER = b"\x01\x00"     # starts each piece of sound sent (a screen frame starts 0xFF)
+SOUND_QUEUE = 12                # pieces of sound (~0.5 s) waiting for a slow phone, at most
 
 log = logging.getLogger("pocket-desk")
 
@@ -569,7 +573,15 @@ class Outbox:
         self.last_cursor = None
         self.seq = 0               # last pointer move from this phone that was applied
         self.notes = []
+        self.sound = False         # plays the PC's sound
+        self.audio = collections.deque()
         self.ready = asyncio.Event()
+
+    def put_audio(self, piece):
+        self.audio.append(piece)
+        while len(self.audio) > SOUND_QUEUE:   # a slow connection: drop the oldest, stay live
+            self.audio.popleft()
+        self.ready.set()
 
     def put_frame(self, frame):
         self.frame = frame
@@ -608,6 +620,8 @@ class PocketDesk:
         self._picture = None          # ...and the latest picture copied on it
         self._batches = {}            # files being sent from a phone or laptop, by batch id
         self._screens_msg = None      # the PC's screens as phones and laptops were last told
+        self.sound = wsound.Capture(self._sound_arrived, self._sound_failed)
+        self._loop = None
         self._tasks = set()           # background jobs, kept so they aren't garbage-collected
 
     # ---- who is asking ----
@@ -822,6 +836,8 @@ class PocketDesk:
                 cursor, box.cursor = box.cursor, None
                 frame, box.frame = box.frame, None
                 notes, box.notes = box.notes, []
+                while box.audio:               # sound first: it can't wait for a frame
+                    await ws.send_bytes(box.audio.popleft())
                 for note in notes:
                     await ws.send_str(note)
                 if cursor:
@@ -867,6 +883,8 @@ class PocketDesk:
                         self._spawn(self.share_clipboard([box], asked=True))
                     elif m.get("t") == "showfiles":
                         self._spawn(self.show_sent_files(m.get("batch"), box))
+                    elif m.get("t") == "sound":
+                        self.set_sound(box, m.get("on") is True)
                     else:
                         self.handle_input(m, box)
                     if "q" in m:
@@ -878,8 +896,53 @@ class PocketDesk:
             self.release_mods()       # never leave Shift or Ctrl stuck down on the PC
             self.clients.pop(ws, None)
             self._update_awake()
+            self._update_sound()
             log.info("Phone disconnected")
         return ws
+
+    # ---- sound ----
+    # The PC's sound plays on phones and laptops that turn it on (🔇 Sound): recorded only
+    # while at least one wants it, sent only to those, and never written anywhere.
+    def set_sound(self, box, on):
+        self._loop = asyncio.get_running_loop()
+        box.sound = on
+        if not on:
+            box.audio.clear()
+        self._update_sound()
+        if on:
+            box.put_message({"t": "sound", "on": True, "rate": wsound.RATE, "ch": wsound.CHANNELS})
+
+    def _update_sound(self):
+        listeners = sum(b.sound for b in self.clients.values())
+        if listeners and not self.sound.running:
+            self.sound.start()
+            log.info("Sound on")
+        elif not listeners and self.sound.running:
+            self.sound.stop()
+            log.info("Sound off")
+
+    def _from_sound_thread(self, fn, *args):
+        try:
+            self._loop.call_soon_threadsafe(fn, *args)
+        except (AttributeError, RuntimeError):
+            pass                              # (shutting down)
+
+    def _sound_arrived(self, pcm):            # on the sound thread
+        self._from_sound_thread(self._send_sound, SOUND_HEADER + pcm)
+
+    def _sound_failed(self, text):            # on the sound thread
+        log.warning("Sound: %s", text)
+        self._from_sound_thread(self._tell_listeners, {"t": "sound", "error": text})
+
+    def _send_sound(self, piece):
+        for box in self.clients.values():
+            if box.sound:
+                box.put_audio(piece)
+
+    def _tell_listeners(self, msg):
+        for box in self.clients.values():
+            if box.sound:
+                box.put_message(msg)
 
     def switch_window(self, step):
         """Next app button: go through every open window in a fixed order (Alt+Tab only ever
