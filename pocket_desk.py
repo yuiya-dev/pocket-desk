@@ -48,6 +48,7 @@ DEFAULTS = {
     "fps": 15,
     "jpeg_quality": 60,
     "max_width": 1280,        # frames are scaled down to this width for the phone
+    "sharp": True,            # ...but sharper for a device zoomed in or with a big window
     "keep_awake": True,       # stop Windows sleeping while Pocket Desk runs
     "session_days": 30,       # how long a phone stays logged in
     "phone_url": None,        # address shown on the setup page; normally worked out from Tailscale
@@ -464,6 +465,10 @@ class Screen:
         self.monitor = None
         self.screens = []         # the PC's screens, left to right, as last seen
         self.want = None          # device name of the screen picked to show (None = main)
+        self._raw = None          # the last screenshot, and the picture made from it
+        self._img = None
+        self.frames = {}          # ...and the frames made of it so far, by width
+        self.pic = 0              # which picture that is (counts up)
 
     @staticmethod
     def pick(screens, want):
@@ -501,25 +506,44 @@ class Screen:
                        primary=True, device="")
         if self.want == want:         # (not switched to another screen meanwhile)
             self.monitor, self.screens = mon, screens
-        shot = self._sct.grab({k: mon[k] for k in ("left", "top", "width", "height")})
-        img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
-        if img.width > self.cfg["max_width"]:
-            h = round(img.height * self.cfg["max_width"] / img.width)
-            img = img.resize((self.cfg["max_width"], h), Image.BILINEAR)
-        return img
+        return self._sct.grab({k: mon[k] for k in ("left", "top", "width", "height")})
 
-    def _grab_encoded(self, last_digest):
-        img = self._grab()
-        digest = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
-        if digest == last_digest:
-            return None, digest
-        buf = io.BytesIO()
-        img.save(buf, "JPEG", quality=max(1, min(95, int(self.cfg["jpeg_quality"]))))
-        return buf.getvalue(), digest
+    def widths(self):
+        """Widths frames are sent at: max_width normally, and sharper ones (up to the screen's
+        own width) for a device that shows more pixels than that: a phone zoomed in, a
+        laptop's big window."""
+        native = (self.monitor or {}).get("width") or int(self.cfg["max_width"])
+        sharp = (1920, 2560) if self.cfg["sharp"] else ()
+        return sorted({min(w, native) for w in (int(self.cfg["max_width"]), *sharp)})
 
-    async def grab_encoded(self, last_digest):
+    def width_for(self, need):
+        """The frame width for a device showing the whole screen `need` real pixels wide."""
+        widths = self.widths()
+        return next((w for w in widths if w >= need * 0.9), widths[-1]) if need else widths[0]
+
+    def _grab_encoded(self, widths):
+        """Look at the screen, and have a frame of it (self.frames, JPEG by width) at each
+        width asked for. self.pic counts the pictures: it goes up when anything changed."""
+        shot = self._grab()
+        raw = shot.bgra                       # (a fresh copy every time)
+        if raw != self._raw:
+            self._raw = raw
+            self._img = Image.frombuffer("RGB", shot.size, raw, "raw", "BGRX", 0, 1)
+            self.frames = {}
+            self.pic += 1
+        for w in widths:
+            if w in self.frames:              # (made already: nothing changed since)
+                continue
+            img = self._img
+            if img.width > w:
+                img = img.resize((w, round(img.height * w / img.width)), Image.BILINEAR)
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=max(1, min(95, int(self.cfg["jpeg_quality"]))))
+            self.frames = {**self.frames, w: buf.getvalue()}   # (read from the event loop)
+
+    async def grab_encoded(self, widths):
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self.pool, self._grab_encoded, last_digest)
+        return await loop.run_in_executor(self.pool, self._grab_encoded, widths)
 
     def to_screen(self, nx, ny):
         """Phone sends 0..1 positions; turn them into real pixel coordinates."""
@@ -572,6 +596,8 @@ class Outbox:
         self.cursor = None
         self.last_cursor = None
         self.seq = 0               # last pointer move from this phone that was applied
+        self.need = 0              # how many real pixels across it shows the PC's screen at
+        self.sent = None           # (picture, width) of the frame it was last sent
         self.notes = []
         self.sound = False         # plays the PC's sound
         self.audio = collections.deque()
@@ -606,7 +632,6 @@ class PocketDesk:
         self.screen = Screen(cfg)
         self.fails = {}               # client ip -> (count, first_fail_time)
         self.clients = {}             # ws -> Outbox
-        self.last_frame = None
         self.broadcaster = None
         self._phone_url = None
         self._win_order = []          # Next app button: fixed cycling order
@@ -771,31 +796,35 @@ class PocketDesk:
             box.put_cursor(msg)
 
     async def broadcast_loop(self):
-        digest = None
         interval = 1.0 / max(1, min(int(self.cfg["fps"]), 30))
         while self.clients:
             started = time.perf_counter()
+            boxes = list(self.clients.values())
+            sizes = {box: self.screen.width_for(box.need) for box in boxes}
             try:
-                frame, digest = await self.screen.grab_encoded(digest)
+                await self.screen.grab_encoded(set(sizes.values()))
             except Exception:
                 log.exception("Screen capture failed")
-                frame = None
                 await asyncio.sleep(1)
             self.check_clipboard()
             self.announce_screens()           # a screen plugged in or unplugged
             cursor = self.cursor_state()
-            for box in list(self.clients.values()):
-                if frame:
-                    box.put_frame(frame)
+            for box in boxes:
+                self.send_frame(box, sizes[box])
                 if cursor:
                     self.send_cursor(box, cursor)
-            if frame:
-                self.last_frame = frame
             await asyncio.sleep(max(0, interval - (time.perf_counter() - started)))
         self.broadcaster = None
         self._clip_seq = None
         self._screens_msg = None
         self._update_awake()
+
+    def send_frame(self, box, width):
+        """The screen as it is now, at this width, unless this device has it already."""
+        frame, sent = self.screen.frames.get(width), (self.screen.pic, width)
+        if frame and box.sent != sent:
+            box.sent = sent
+            box.put_frame(frame)
 
     def announce_screens(self, boxes=None):
         """Tell phones and laptops how many screens the PC has and which one they see (the
@@ -856,8 +885,7 @@ class PocketDesk:
         log.info("Phone connected from %s", self.client_ip(request))
 
         box = Outbox()
-        if self.last_frame:
-            box.put_frame(self.last_frame)
+        self.send_frame(box, self.screen.width_for(0))    # what the screen looks like, right away
         cursor = self.cursor_state()
         if cursor:
             self.send_cursor(box, cursor)
@@ -1310,6 +1338,10 @@ class PocketDesk:
             note = self.next_screen(-1 if m.get("dir") == -1 else 1)
             if box:
                 box.put_note(note)
+        elif t == "view" and box:
+            # How big this device shows the screen: zoomed in, or a laptop's big window,
+            # gets a sharper picture (see Screen.widths).
+            box.need = max(0, min(20_000, int(m.get("need", 0))))
 
 
 @web.middleware

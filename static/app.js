@@ -50,6 +50,7 @@ function connect() {
     if (/onnecting/.test(statusEl.textContent)) setStatus("Live", 1200);
     if (!clipCard.hidden) send({ t: "clipget" });   // the card opened while offline
     if (sound.on) send({ t: "sound", on: true });
+    needSent = 0; reportNeed();
   };
   ws.onmessage = async (e) => {
     if (typeof e.data === "string") {
@@ -60,7 +61,11 @@ function connect() {
     try {
       const bmp = await createImageBitmap(new Blob([e.data], { type: "image/jpeg" }));
       if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-        canvas.width = bmp.width; canvas.height = bmp.height; fitNow(); restoreZoom();
+        // A sharper (or plainer) frame of the same screen keeps the view as it is; another
+        // screen, or the first frame, starts from the whole screen.
+        const same = canvas.width && Math.abs(canvas.width / canvas.height - bmp.width / bmp.height) < 0.01;
+        canvas.width = bmp.width; canvas.height = bmp.height;
+        if (same) { clampView(); apply(); } else { fitNow(); restoreZoom(); }
       }
       ctx.drawImage(bmp, 0, 0);
       bmp.close();
@@ -123,6 +128,22 @@ function apply() {
   drawCursor();
   zoomBtn.textContent = `🔍 ${Math.round(view.zoom * 10) / 10}x`;
   if (typeof rememberZoom === "function" && zoomRestored) rememberZoom();
+  reportNeed();
+}
+
+// The PC sends the screen as sharp as this device shows it: 1280 pixels across normally,
+// more (up to the PC screen's own width) when zoomed in or in a laptop's big window. So it's
+// told how many real pixels across the whole screen takes here, when that changes.
+var needSent = 0, needTimer = 0;      // (var: apply() may run before this line)
+function reportNeed() {
+  clearTimeout(needTimer);
+  needTimer = setTimeout(() => {
+    if (!canvas.width) return;
+    const need = Math.round(canvas.getBoundingClientRect().width * devicePixelRatio);
+    if (Math.abs(need - needSent) <= needSent * 0.05) return;
+    needSent = need;
+    send({ t: "view", need });
+  }, 300);
 }
 
 function clampView() {

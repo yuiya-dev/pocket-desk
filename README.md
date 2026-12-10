@@ -112,7 +112,8 @@ The first toolbar button switches between **🖱 Trackpad** (default, precise) a
 ### Toolbar
 
 - **🎚 Speed**: trackpad speed, 0.3x to 3x.
-- **🔍**: cycles 1x → 2x → 3x zoom around the pointer, following it as it moves.
+- **🔍**: cycles 1x → 2x → 3x zoom around the pointer, following it as it moves. Zoomed in
+  (this way or by pinching), the PC sends a sharper picture, so small text stays readable.
 - **Next app ⇥**: brings the next open window to the front and shows its name, e.g. "3/5 Notepad".
   Minimized windows are restored. If the window is on the PC's other screen, the picture
   switches to that screen.
@@ -144,6 +145,8 @@ browser; the PC being controlled is still Windows.
 - **Scrolling:** the wheel and two-finger touchpad scrolling scroll the PC; Shift + wheel
   scrolls sideways.
 - **Zoom:** pinch on the touchpad, or Ctrl + wheel, zooms the picture (not the PC).
+- **Sharpness:** in a big browser window the picture comes at the PC screen's full
+  resolution, rather than shrunk to phone size.
 - **Keyboard:** keys and shortcuts go to the PC as you press them (Ctrl+C, Ctrl+S, F5,
   Shift+Enter...). On a Mac, ⌘ acts as Ctrl.
 - **Kept by the laptop itself:** a few shortcuts are handled by the laptop and its browser
@@ -263,7 +266,8 @@ Restart Pocket Desk after editing it: run `setup.ps1` again, or log out of Windo
 | `bind` | `"tailscale"` | `"tailscale"` = this PC + its Tailscale address. `"local"` = this PC only (e.g. behind your own reverse proxy) |
 | `fps` | `15` | Frames per second sent to the phone (max 30) |
 | `jpeg_quality` | `60` | 1–95; higher is sharper but uses more data |
-| `max_width` | `1280` | Frames are scaled down to this width |
+| `max_width` | `1280` | Frames are scaled down to this width (but see `sharp`) |
+| `sharp` | `true` | A phone zoomed in, or a laptop with a big window, gets a sharper picture: up to the screen's own width (2560 at most). Uses more data. `false` = always `max_width` |
 | `keep_awake` | `true` | Stop Windows going to sleep while Pocket Desk runs |
 | `session_days` | `30` | How long a phone stays logged in |
 | `phone_url` | (auto) | Address to show on the setup page, if the automatic one is wrong |
