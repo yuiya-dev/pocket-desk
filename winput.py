@@ -1,6 +1,10 @@
 """Windows mouse and keyboard control through SendInput (ctypes, no extra packages)."""
 
 import ctypes
+import io
+import os
+import struct
+import subprocess
 import time
 from ctypes import wintypes
 
@@ -343,10 +347,18 @@ def activate_window(hwnd):
     return bool(ok), moved
 
 
-# --- clipboard (text only) --------------------------------------------------------
+# --- clipboard: text, and files copied in File Explorer --------------------------
 
 CF_UNICODETEXT = 13
+CF_DIB = 8                    # a picture, as a bitmap
+CF_HDROP = 15                 # files copied in File Explorer
 GMEM_MOVEABLE = 0x0002
+DROPEFFECT_COPY = 1
+
+shell32 = ctypes.WinDLL("shell32")
+ole32 = ctypes.WinDLL("ole32")
+shell32.DragQueryFileW.argtypes = (wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT)
+shell32.DragQueryFileW.restype = wintypes.UINT
 
 user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
 user32.OpenClipboard.argtypes = (wintypes.HWND,)
@@ -412,17 +424,34 @@ def _marked_private():
     return False
 
 
-def get_clipboard_text(max_chars):
-    """What's copied on this PC, as (kind, text): ("text", s); ("none", None) when it isn't
-    text (a picture, files); ("private", None) when the program that copied it marked it
-    private; ("big", None) over max_chars; ("busy", None) if another program held it."""
+def _hdrop_files(h):
+    """The paths in a CF_HDROP block (what File Explorer puts on the clipboard)."""
+    files = []
+    for i in range(shell32.DragQueryFileW(h, 0xFFFFFFFF, None, 0)):
+        n = shell32.DragQueryFileW(h, i, None, 0) + 1
+        buf = ctypes.create_unicode_buffer(n)
+        shell32.DragQueryFileW(h, i, buf, n)
+        files.append(buf.value)
+    return files
+
+
+def get_clipboard(max_chars):
+    """What's copied on this PC, as (kind, value): ("text", s); ("files", [paths]) for files
+    or folders copied in File Explorer; ("none", None) for nothing or something else (a
+    picture); ("private", None) when the program that copied it marked it private; ("big",
+    None) for text over max_chars; ("busy", None) if another program held the clipboard."""
     if not _open_clipboard():
         return "busy", None
     try:
-        if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
-            return "none", None
         if _marked_private():
             return "private", None
+        if user32.IsClipboardFormatAvailable(CF_HDROP):
+            h = user32.GetClipboardData(CF_HDROP)
+            files = _hdrop_files(h) if h else []
+            if files:
+                return "files", files
+        if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return "none", None
         h = user32.GetClipboardData(CF_UNICODETEXT)
         p = kernel32.GlobalLock(h) if h else None
         if not p:
@@ -438,31 +467,170 @@ def get_clipboard_text(max_chars):
         user32.CloseClipboard()
 
 
-def set_clipboard_text(text):
-    """Put text on this PC's clipboard (replacing what was there). Returns the new clipboard
-    sequence number, or None if another program held the clipboard too long."""
-    text = text.replace("\0", "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
-    data = text.encode("utf-16-le") + b"\0\0"
-    h = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
-    if not h:
-        return None
-    p = kernel32.GlobalLock(h)
-    ctypes.memmove(p, data, len(data))
-    kernel32.GlobalUnlock(h)
+def _set_clipboard(items):
+    """Replace what's copied with [(format, bytes), ...]. Returns the new clipboard sequence
+    number, or None if another program held the clipboard too long."""
+    handles = []
+    for fmt, data in items:
+        h = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not h:
+            for _, other in handles:
+                kernel32.GlobalFree(other)
+            return None
+        p = kernel32.GlobalLock(h)
+        ctypes.memmove(p, data, len(data))
+        kernel32.GlobalUnlock(h)
+        handles.append((fmt, h))
     # Windows wants a window to own what's copied; a hidden one made just for this will do.
     owner = user32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
     try:
         if not _open_clipboard(owner):
-            kernel32.GlobalFree(h)
+            for _, h in handles:
+                kernel32.GlobalFree(h)
             return None
         try:
             user32.EmptyClipboard()
-            if not user32.SetClipboardData(CF_UNICODETEXT, h):
-                kernel32.GlobalFree(h)    # still ours: Windows didn't take it
-                return None
+            for i, (fmt, h) in enumerate(handles):
+                if not user32.SetClipboardData(fmt, h):
+                    for _, rest in handles[i:]:
+                        kernel32.GlobalFree(rest)     # still ours: Windows didn't take them
+                    return None
         finally:
             user32.CloseClipboard()
         return clipboard_seq()
     finally:
         if owner:
             user32.DestroyWindow(owner)
+
+
+def set_clipboard_text(text):
+    """Put text on this PC's clipboard (replacing what was there)."""
+    text = text.replace("\0", "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    return _set_clipboard([(CF_UNICODETEXT, text.encode("utf-16-le") + b"\0\0")])
+
+
+def _hdrop_bytes(paths):
+    # A DROPFILES header (the list starts at byte 20 and is in wide characters), then each
+    # path ending in a NUL, and one more NUL to end the list.
+    return struct.pack("<IiiII", 20, 0, 0, 0, 1) + ("\0".join(paths) + "\0\0").encode("utf-16-le")
+
+
+def set_clipboard_files(paths, picture=None):
+    """Put files on this PC's clipboard as if copied in File Explorer, so Ctrl+V pastes them
+    into a folder, an email or a chat. With picture (the path of one of them, a picture),
+    the picture itself is on the clipboard too, so pasting into a document or Paint gives
+    the picture rather than a file."""
+    items = [(CF_HDROP, _hdrop_bytes(paths)),
+             (user32.RegisterClipboardFormatW("Preferred DropEffect"),
+              struct.pack("<I", DROPEFFECT_COPY))]
+    if picture:
+        items += _picture_formats(picture)
+    return _set_clipboard(items)
+
+
+def _picture_formats(path):
+    """A picture file as Windows apps expect it on the clipboard: PNG (keeps transparency)
+    for apps that take it, and a plain bitmap for the rest. [] if it isn't a picture."""
+    from PIL import Image
+    try:
+        if os.path.getsize(path) > 40_000_000:
+            return []
+        with Image.open(path) as im:
+            if im.width * im.height > 50_000_000:
+                return []
+            im.load()
+            if im.format == "PNG":
+                with open(path, "rb") as f:
+                    png = f.read()
+            else:
+                b = io.BytesIO()
+                im.save(b, "PNG")
+                png = b.getvalue()
+            rgba = im.convert("RGBA")
+            flat = Image.new("RGB", im.size, "white")     # see-through parts become white
+            flat.paste(rgba, mask=rgba.getchannel("A"))
+            bmp = io.BytesIO()
+            flat.save(bmp, "BMP")
+    except Exception:
+        return []
+    return [(user32.RegisterClipboardFormatW("PNG"), png),
+            (CF_DIB, bmp.getvalue()[14:])]      # a bitmap file minus its 14-byte file header
+
+
+kernel32.GetFileAttributesW.argtypes = (wintypes.LPCWSTR,)
+kernel32.GetFileAttributesW.restype = wintypes.DWORD
+kernel32.SetFileAttributesW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD)
+FILE_ATTRIBUTE_HIDDEN = 0x2
+
+
+def set_hidden(path, hidden):
+    """Hide a file in File Explorer (or show it again)."""
+    a = kernel32.GetFileAttributesW(path)
+    if a != 0xFFFFFFFF:
+        kernel32.SetFileAttributesW(path, a | FILE_ATTRIBUTE_HIDDEN if hidden
+                                    else a & ~FILE_ATTRIBUTE_HIDDEN)
+
+
+# --- files: where they're saved, and showing them -----------------------------------
+
+class GUID(ctypes.Structure):
+    _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD), ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8)]
+
+
+FOLDERID_DOWNLOADS = GUID(0x374DE290, 0x123F, 0x4565,
+                          (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B))
+shell32.SHGetKnownFolderPath.argtypes = (ctypes.POINTER(GUID), wintypes.DWORD, wintypes.HANDLE,
+                                         ctypes.POINTER(ctypes.c_void_p))
+shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+shell32.ILCreateFromPathW.argtypes = (wintypes.LPCWSTR,)
+shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+shell32.ILFree.argtypes = (ctypes.c_void_p,)
+shell32.SHOpenFolderAndSelectItems.argtypes = (ctypes.c_void_p, wintypes.UINT,
+                                               ctypes.POINTER(ctypes.c_void_p), wintypes.DWORD)
+shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+ole32.CoTaskMemFree.argtypes = (ctypes.c_void_p,)
+ole32.CoInitializeEx.argtypes = (ctypes.c_void_p, wintypes.DWORD)
+ole32.CoInitializeEx.restype = ctypes.c_long
+user32.AllowSetForegroundWindow.argtypes = (wintypes.DWORD,)
+ASFW_ANY = 0xFFFFFFFF
+COINIT_APARTMENTTHREADED = 0x2
+
+
+def downloads_folder():
+    """This PC's Downloads folder (wherever the user has moved it)."""
+    p = ctypes.c_void_p()
+    if shell32.SHGetKnownFolderPath(ctypes.byref(FOLDERID_DOWNLOADS), 0, None, ctypes.byref(p)) == 0:
+        try:
+            path = ctypes.wstring_at(p.value)
+        finally:
+            ole32.CoTaskMemFree(p)
+        if path:
+            return path
+    return os.path.join(os.path.expanduser("~"), "Downloads")
+
+
+def show_files(paths):
+    """Open File Explorer on the PC at these files' folder, with them selected."""
+    folder = os.path.dirname(paths[0])
+    paths = [p for p in paths if os.path.dirname(p) == folder]
+    # We sent the latest input, so we may let Explorer come to the front.
+    _send(_mouse(MOUSEEVENTF_MOVE))
+    user32.AllowSetForegroundWindow(ASFW_ANY)
+    ok = False
+    hr = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    try:
+        where = shell32.ILCreateFromPathW(folder)
+        items = [i for i in (shell32.ILCreateFromPathW(p) for p in paths) if i]
+        try:
+            if where and items:
+                arr = (ctypes.c_void_p * len(items))(*items)
+                ok = shell32.SHOpenFolderAndSelectItems(where, len(items), arr, 0) == 0
+        finally:
+            for i in items + ([where] if where else []):
+                shell32.ILFree(i)
+    finally:
+        if hr >= 0:
+            ole32.CoUninitialize()
+    if not ok:
+        subprocess.Popen(f'explorer /select,"{paths[0]}"')

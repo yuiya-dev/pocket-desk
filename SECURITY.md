@@ -19,6 +19,12 @@ found, how to reproduce it, and what an attacker could do with it.
 - A logged-in phone or laptop sees the screen, controls the PC, and shares its clipboard: text
   copied on the PC is sent to connected devices (never logged). Text the copying app marks
   private, as password managers do, isn't sent.
+- Files: a logged-in device can download only the files currently copied in File Explorer
+  (through an unguessable link that stops working once something else is copied, after at most
+  30 minutes' grace),
+  and can save files only into the PC's Downloads folder (or a temp folder, for a paste), never
+  over an existing file. Downloads are served as attachments in a sandbox, so a downloaded web
+  page can't run as part of Pocket Desk. File names aren't logged.
 
 Issues in those areas, or anything that lets someone control the PC without the password,
 are the most important to report.

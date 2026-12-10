@@ -30,7 +30,8 @@
   <button data-act="zoom" title="Zoom (follows the pointer)">🔍 1x</button>
   <button data-act="nextwin" title="Bring the next open app to the front">Next app ⇥</button>
   <button data-act="kbd" title="Keyboard">⌨</button>
-  <button data-act="clip" title="Clipboard: share text with the PC" aria-label="Clipboard">📋</button>
+  <button data-act="clip" title="Clipboard: share text and files with the PC" aria-label="Clipboard">📋</button>
+  <button data-act="files" title="Send files to the PC" aria-label="Send files">📁</button>
   <button data-keys="enter">Enter</button>
   <button data-keys="backspace">⌫</button>
   <button data-keys="esc">Esc</button>
@@ -87,6 +88,7 @@
       <button type="button" data-clip="paste" class="primary" disabled>Paste on PC</button>
       <button type="button" data-clip="send" disabled>Copy to PC</button>
     </div>
+    <button type="button" data-clip="files">📁 Send files to the PC…</button>
   </section>
   <p id="clip-tip"></p>
 </div>
@@ -95,6 +97,15 @@
   <button type="button" data-clip="copy" class="primary" id="clip-toast-copy">Copy to phone</button>
   <button type="button" data-clip="dismiss" class="ghost" aria-label="Dismiss">✕</button>
 </div>
+<div id="file-toast" hidden role="status">
+  <div class="clip-toast-text"><b id="file-title"></b><span id="file-detail"></span>
+    <div class="file-bar" id="file-bar"><i id="file-progress"></i></div></div>
+  <button type="button" data-file="act" class="primary" id="file-act"></button>
+  <button type="button" data-file="dismiss" class="ghost" aria-label="Dismiss" id="file-dismiss">✕</button>
+</div>
+<div id="drop-zone" hidden><div><b>Drop to send to the PC</b>
+  <span>Saved in the PC's Downloads folder, and copied there, so Ctrl+V pastes them</span></div></div>
+<input type="file" id="file-pick" multiple hidden>
 <textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Type to PC"></textarea>
 <script src="/app.js"></script>
 </body>

@@ -622,6 +622,7 @@ document.getElementById("bar").addEventListener("click", (e) => {
   else if (btn.dataset.act === "nextwin") send({ t: "window", dir: 1 });
   else if (btn.dataset.act === "kbd") toggleKeyboard();
   else if (btn.dataset.act === "clip") toggleClipCard();
+  else if (btn.dataset.act === "files") pickFiles();
 });
 
 // ---------- toolbar order card ----------
@@ -670,7 +671,7 @@ function saveHidden() { localStorage.setItem(HIDDEN_KEY, JSON.stringify([...hidd
 applyHidden();
 
 // Names in the card for buttons whose label is only a symbol or changes.
-const NAMES = { mode: "🖱 Trackpad / Touch", speed: "🎚 Speed", zoom: "🔍 Zoom", kbd: "⌨ Keyboard", clip: "📋 Clipboard",
+const NAMES = { mode: "🖱 Trackpad / Touch", speed: "🎚 Speed", zoom: "🔍 Zoom", kbd: "⌨ Keyboard", clip: "📋 Clipboard", files: "📁 Send files",
   backspace: "⌫ Backspace", left: "← Left arrow", up: "↑ Up arrow", down: "↓ Down arrow",
   right: "→ Right arrow", "alt,f4": "Close window", logout: "Log out" };
 const itemName = (el) => NAMES[el.dataset.id] || el.textContent.trim();
@@ -892,12 +893,13 @@ kbd.addEventListener("keydown", (e) => {
 // clipboard while you click, tap or press a key. So:
 // - Copied on the PC -> the PC sends the text here. A laptop copies it straight away (the key
 //   or click that copied is still fresh); a phone shows "Copied on the PC [Copy to phone]",
-//   one tap.
-// - Copied here -> a laptop's Ctrl+V / ⌘V hands this computer's text to the page, which puts
-//   it on the PC's clipboard and pastes it. On a phone, paste into the 📋 card's box.
-// Only text is shared. The PC skips anything the copying app marked private (passwords).
+//   one tap. Files copied in File Explorer pop up the same way, with a Download button.
+// - Copied here -> a laptop's Ctrl+V / ⌘V hands this computer's text (or copied files) to the
+//   page, which puts it on the PC's clipboard and pastes it. On a phone, paste into the 📋
+//   card's box (or send files with 📁, see "files").
+// The PC skips anything the copying app marked private (passwords).
 const CLIP_MAX = 500000, MAX_MESSAGE = 2000000;
-const clip = { pc: null, kind: null, at: 0, sent: null };  // PC clipboard as last heard, when
+const clip = { pc: null, files: null, kind: null, at: 0, sent: null };  // PC clipboard as last heard, when
                                                 // it changed, and the last text sent from here
 let backAt = performance.now();                 // when this page last came back from another app
 window.addEventListener("focus", (e) => { if (e.target === window) backAt = performance.now(); });
@@ -911,7 +913,7 @@ const clipTip = document.getElementById("clip-tip");
 const clipToast = document.getElementById("clip-toast");
 const clipBtn = document.querySelector('[data-act="clip"]');
 const CLIP_EMPTY = {
-  none: "No text: the PC's clipboard is empty, or holds a picture or files (those stay on the PC).",
+  none: "Nothing to share: the PC's clipboard is empty, or holds a picture (pictures stay on the PC).",
   private: "Marked private on the PC (like a copied password), so it isn't shared.",
   big: "Too long to share (over 500,000 characters).",
   busy: "The PC's clipboard is busy right now. Close this and open it again.",
@@ -956,10 +958,15 @@ function canCopyNow() {
 function onClip(m) {
   clip.kind = m.kind;
   clip.pc = m.kind === "text" ? norm(m.s || "") : null;
+  clip.files = m.kind === "files" ? m : null;
   if (m.ask) { renderClip(); return; }           // the answer to opening the card: not news
   if (clip.pc && clip.pc === clip.sent) { renderClip(); return; }   // what we just sent over
   clip.at = performance.now();
   renderClip();
+  if (clip.files) {                               // downloads only start with a tap
+    if (clipCard.hidden) showToast();
+    return;
+  }
   if (!clip.pc) {
     hideToast();
     if (m.kind === "private") setStatus("📋 Copied on the PC, but marked private (like a password), so it stays there", 3500);
@@ -977,17 +984,75 @@ function onClip(m) {
 // ---- "Copied on the PC" pop-up ----
 let toastTimer = 0;
 function showToast() {
-  const first = clip.pc.split("\n").map((l) => l.trim()).find(Boolean) || "(spaces)";
-  document.getElementById("clip-toast-preview").textContent =
-    `“${first.length > 80 ? first.slice(0, 80) + "…" : first}”`;
   const btn = document.getElementById("clip-toast-copy");
-  btn.textContent = `Copy to ${hereWord()}`; btn.classList.remove("done");
+  const shown = document.getElementById("clip-toast-preview");
+  if (clip.files) {
+    shown.textContent = filesLine(clip.files);
+    btn.textContent = "Download";
+  } else {
+    const first = clip.pc.split("\n").map((l) => l.trim()).find(Boolean) || "(spaces)";
+    shown.textContent = `“${first.length > 80 ? first.slice(0, 80) + "…" : first}”`;
+    btn.textContent = `Copy to ${hereWord()}`;
+  }
+  btn.classList.remove("done");
+  clipToast.classList.toggle("files", !!clip.files);
   clipToast.hidden = false;
   placeFloating();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(hideToast, 12000);
+  toastTimer = setTimeout(hideToast, clip.files ? 20000 : 12000);
 }
-function hideToast() { clearTimeout(toastTimer); clipToast.hidden = true; }
+function hideToast() { clearTimeout(toastTimer); clipToast.hidden = true; placeFloating(); }
+
+// ---- files copied on the PC ----
+function fmtSize(n) {
+  if (n < 1024) return `${n} bytes`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
+  return `${n < 10 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
+}
+const fileIcon = (it) => (it.d ? "📁" : "📄");
+// One line: "📄 report.pdf · 2.1 MB", "📁 Photos · 120 files · 1.2 GB", "📄 a.txt and 3 more · 9 KB".
+function filesLine(f) {
+  const n = f.items.length + f.more, first = f.items[0];
+  const what = n === 1 ? `${fileIcon(first)} ${first.n}` : `${fileIcon(first)} ${first.n} and ${n - 1} more`;
+  const over = f.over ? "over " : "";
+  const count = f.items.some((it) => it.d) ? ` · ${over}${f.count.toLocaleString()} file${f.count === 1 ? "" : "s"}` : "";
+  return `${what}${count} · ${over}${fmtSize(f.size)}`;
+}
+function filesList(f) {
+  const box = document.createElement("div");
+  box.className = "clip-files";
+  for (const it of f.items.slice(0, 8)) {
+    const row = document.createElement("div"), name = document.createElement("span"), size = document.createElement("em");
+    name.textContent = `${fileIcon(it)} ${it.n}`;
+    size.textContent = it.d ? "folder" : fmtSize(it.s);
+    row.append(name, size);
+    box.append(row);
+  }
+  const n = f.items.length + f.more, sum = document.createElement("div");
+  sum.className = "sum";
+  const over = f.over ? "over " : "";
+  sum.textContent = (n > 8 ? `and ${n - 8} more · ` : "") +
+    `${over}${f.count.toLocaleString()} file${f.count === 1 ? "" : "s"}, ${over}${fmtSize(f.size)}` +
+    (f.zip ? " · downloads as one zip" : "");
+  if (n > 1 || f.zip) box.append(sum);
+  return box;
+}
+function downloadFromPc(btn) {
+  const f = clip.files;
+  if (!f) return;
+  const a = document.createElement("a");
+  a.href = `/files/${encodeURIComponent(f.id)}/${encodeURIComponent(f.name)}`;
+  a.download = f.name;
+  a.hidden = true;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  flashDone(btn, "✓ Downloading");
+  if (clipToast.contains(btn)) { clearTimeout(toastTimer); toastTimer = setTimeout(hideToast, 900); }
+  setStatus(`⬇ ${f.name}: it's in this ${hereWord()}'s downloads`, 3500);
+}
 
 // ---- 📋 card ----
 function preview(t) {
@@ -997,26 +1062,37 @@ function renderClip() {
   if (clipCard.hidden) return;
   const word = hereWord();
   const has = typeof clip.pc === "string" && clip.pc.length > 0;
-  clipPcEl.textContent = has ? preview(clip.pc)
-    : clip.kind === "text" ? "The PC's clipboard is empty."
-    : CLIP_EMPTY[clip.kind] || "Checking the PC…";
-  clipPcEl.classList.toggle("empty", !has);
-  if (!clipCopyBtn.classList.contains("done")) clipCopyBtn.textContent = `Copy to this ${word}`;
-  clipCopyBtn.disabled = !has;
+  const f = clip.files;
+  if (f) clipPcEl.replaceChildren(filesList(f));
+  else {
+    clipPcEl.textContent = has ? preview(clip.pc)
+      : clip.kind === "text" ? "The PC's clipboard is empty."
+      : CLIP_EMPTY[clip.kind] || "Checking the PC…";
+  }
+  clipPcEl.classList.toggle("empty", !has && !f);
+  if (!clipCopyBtn.classList.contains("done")) {
+    clipCopyBtn.textContent = f ? (f.zip ? "⬇ Download as one zip" : "⬇ Download") : `Copy to this ${word}`;
+  }
+  clipCopyBtn.disabled = !has && !f;
   const typed = clipOut.value.length > 0;
   for (const b of clipCard.querySelectorAll('[data-clip="paste"], [data-clip="send"]')) b.disabled = !typed;
   clipTip.textContent = word === "computer"
-    ? `Shortcuts work too: ${isMac ? "⌘V" : "Ctrl+V"} pastes this computer's text on the PC, and text you copy on the PC is copied here by itself.`
-    : `Text you copy on the PC also pops up at the bottom, with a Copy to ${word} button.`;
+    ? `Shortcuts work too: ${isMac ? "⌘V" : "Ctrl+V"} pastes this computer's text or copied files on the PC, text you copy on the PC is copied here by itself, and files can be dropped anywhere on the page.`
+    : `Text and files you copy on the PC also pop up at the bottom, with a Copy or Download button.`;
 }
 function placeFloating() {
-  const bottom = `${document.getElementById("bar").offsetHeight + 10 / pageK}px`;
+  let bottom = document.getElementById("bar").offsetHeight + 10 / pageK;
   const card = document.getElementById("clip-card"), toast = document.getElementById("clip-toast");
+  const files = document.getElementById("file-toast");
   if (card && !card.hidden) {
-    card.style.bottom = bottom;
+    card.style.bottom = `${bottom}px`;
     card.style.maxHeight = `${document.getElementById("stage").clientHeight - 20 / pageK}px`;
   }
-  if (toast && !toast.hidden) toast.style.bottom = bottom;
+  if (toast && !toast.hidden) {
+    toast.style.bottom = `${bottom}px`;
+    bottom += toast.offsetHeight + 8 / pageK;     // the sending progress goes above it
+  }
+  if (files && !files.hidden) files.style.bottom = `${bottom}px`;
 }
 function toggleClipCard(open = clipCard.hidden) {
   if (open) {
@@ -1042,6 +1118,7 @@ function flashDone(btn, text) {
   setTimeout(() => { btn.classList.remove("done"); btn.textContent = label; renderClip(); }, 1200);
 }
 function copyFromPc(btn) {
+  if (clip.files) { downloadFromPc(btn); return; }
   if (!clip.pc) return;
   if (copyHere(clip.pc)) {
     flashDone(btn, "✓ Copied");
@@ -1086,6 +1163,7 @@ function onClipButton(e) {
       toggleClipCard(false);
     }
   }
+  else if (act === "files") { toggleClipCard(false); pickFiles(); }
   else if (act === "done") toggleClipCard(false);
   else if (act === "dismiss") hideToast();
   else if (act === "open") toggleClipCard(true);
@@ -1142,18 +1220,226 @@ function startPaste(keys) {
 document.addEventListener("paste", (e) => {
   if (e.target === clipOut) return;               // the card's box: an ordinary paste
   const text = norm((e.clipboardData && e.clipboardData.getData("text/plain")) || "");
+  const files = e.clipboardData ? [...e.clipboardData.files] : [];
+  // Files copied in this computer's file manager (a Mac also gives their names as text), or
+  // a copied picture such as a screenshot.
+  const fileCopy = files.length > 0 &&
+    (!text || text.split("\n").every((l) => !l.trim() || files.some((f) => f.name === l.trim())));
   const w = pasteWait;
   if (w) {
     clearTimeout(w.timer); pasteWait = null;
     e.preventDefault();
     endCatch();
-    if (text && text !== clip.pc && backAt > clip.at) sendPaste(text, w.keys, `📋 Pasted from this ${hereWord()}`);
+    const mine = backAt > clip.at;               // been in another app since the PC last copied
+    if (fileCopy && mine) pasteFiles(files, w.keys);
+    else if (text && text !== clip.pc && mine) sendPaste(text, w.keys, `📋 Pasted from this ${hereWord()}`);
     else send({ t: "key", keys: w.keys });
   } else if (e.target === kbd) {                  // the phone's own Paste in the ⌨ box
     e.preventDefault();
     if (text) sendPaste(text, ["ctrl", "v"], "📋 Pasted on the PC");
   }
 }, true);
+
+// ---------- files: sent from here to the PC ----------
+// 📁 (or "Send files to the PC…" in the 📋 card) picks files; on a computer they can also be
+// dropped anywhere on the page (folders too), or copied in its file manager and pasted with
+// Ctrl+V. They go one at a time into the PC's Downloads folder (never over a file already
+// there), then they're copied on the PC, so Ctrl+V pastes them into a folder, an email or a
+// chat. A Ctrl+V paste is pasted right away instead, and isn't kept in Downloads.
+const filePick = document.getElementById("file-pick");
+const fileToast = document.getElementById("file-toast");
+const fileBar = document.getElementById("file-bar");
+const fileAct = document.getElementById("file-act");
+let sending = null;               // files on their way: { batch, n, total, base, i, xhr, ... }
+let fileToastTimer = 0, onFileAct = null;
+
+function pickFiles() {
+  if (sending) { setStatus("Still sending the last files", 2000); return; }
+  filePick.value = "";
+  filePick.click();
+}
+filePick.addEventListener("change", () => {
+  sendFiles([...filePick.files].map((file) => ({ file, path: file.name })));
+  filePick.value = "";
+});
+
+function showFileToast({ title, detail = "", progress = null, act = "", onAct = null, ok = false, hideAfter = 0 }) {
+  document.getElementById("file-title").textContent = title;
+  document.getElementById("file-detail").textContent = detail;
+  fileBar.hidden = progress === null;
+  if (progress !== null) document.getElementById("file-progress").style.width = `${Math.round(progress * 100)}%`;
+  fileAct.textContent = act;
+  onFileAct = onAct;
+  fileToast.classList.toggle("ok", ok);
+  const fresh = fileToast.hidden;
+  fileToast.hidden = false;
+  if (fresh) placeFloating();
+  clearTimeout(fileToastTimer);
+  if (hideAfter) fileToastTimer = setTimeout(hideFileToast, hideAfter);
+}
+function hideFileToast() { clearTimeout(fileToastTimer); fileToast.hidden = true; }
+fileToast.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-file]");
+  if (!b) return;
+  if (b.dataset.file === "act" && onFileAct) onFileAct();
+  else if (b.dataset.file === "dismiss") {
+    if (sending) sending.quiet = true;            // keeps sending, out of the way
+    hideFileToast();
+  }
+});
+
+const baseName = (path) => path.split("/").pop();
+function showProgress(s, loaded) {
+  if (s.quiet) return;
+  const done = s.base + loaded, item = s.list[s.i];
+  const sizes = `${fmtSize(done)} of ${fmtSize(s.total)}`;
+  showFileToast({
+    title: s.paste ? "Sending to the PC to paste…" : s.n === 1 ? `Sending ${baseName(item.path)}` : `Sending ${s.i + 1} of ${s.n}`,
+    detail: s.n === 1 ? sizes : `${baseName(item.path)} · ${sizes}`,
+    progress: s.total ? done / s.total : s.i / s.n,
+    act: "Stop", onAct: () => { s.xhr && s.xhr.abort(); },
+  });
+}
+
+function uploadOne(s, last) {
+  const item = s.list[s.i];
+  return new Promise((resolve, reject) => {
+    const q = new URLSearchParams({ batch: s.batch, name: item.path, size: String(item.file.size) });
+    if (last) q.set("last", "1");
+    if (s.paste) q.set("paste", "1");
+    if (s.picture) q.set("picture", "1");
+    const xhr = s.xhr = new XMLHttpRequest();
+    xhr.open("POST", `/upload?${q}`);
+    xhr.upload.onprogress = (e) => showProgress(s, e.loaded);
+    xhr.onload = () => {
+      let r = null;
+      try { r = JSON.parse(xhr.responseText); } catch { /* not an answer from Pocket Desk */ }
+      if (xhr.status === 200 && r && r.ok) resolve(r);
+      else reject(new Error((r && r.error) || `The PC answered ${xhr.status}.`));
+    };
+    xhr.onerror = () => reject(new Error("The connection to the PC dropped."));
+    xhr.onabort = () => reject(new Error("stopped"));
+    xhr.send(item.file);
+  });
+}
+
+// The PC's clipboard now holds what was just sent (the PC doesn't announce its own copies).
+function pcCopiedFromHere() {
+  clip.pc = null; clip.files = null; clip.kind = null; clip.at = performance.now();
+  hideToast();                                    // an older "Copied on the PC" is out of date
+  renderClip();
+}
+
+async function sendFiles(list, opts = {}) {
+  if (!list.length) { setStatus("Nothing to send (an empty folder?)", 2500); return; }
+  if (sending) { setStatus("Still sending the last files", 2000); return; }
+  const id = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const s = sending = { batch: id, list, n: list.length, i: 0, base: 0, xhr: null, quiet: false,
+    paste: !!opts.paste, picture: !!opts.picture, total: list.reduce((t, x) => t + x.file.size, 0) };
+  const saved = [];
+  let error = null, copied = false;
+  for (s.i = 0; s.i < s.n; s.i++) {
+    showProgress(s, 0);
+    try {
+      const r = await uploadOne(s, s.i === s.n - 1);
+      saved.push(r.name);
+      copied = r.copied;
+    } catch (err) { error = err; break; }
+    s.base += list[s.i].file.size;
+  }
+  sending = null;
+  if (copied) pcCopiedFromHere();
+  const show = saved.length && !s.paste ? "Show on PC" : "";
+  const showIt = () => { send({ t: "showfiles", batch: id }); hideFileToast(); setStatus("Opening File Explorer on the PC", 1500); };
+  if (!error) {
+    if (s.paste) {
+      hideFileToast();
+      send({ t: "key", keys: opts.keys });
+      setStatus(`📋 Pasted from this ${hereWord()}`, 1600);
+      return;
+    }
+    const tops = new Set(list.map((x) => x.path.split("/")[0]));
+    const folder = tops.size === 1 && list[0].path.includes("/") ? [...tops][0] : null;
+    const renamed = s.n === 1 && saved[0] !== list[0].path;
+    showFileToast({
+      title: `✓ ${folder ? `📁 ${folder}` : s.n === 1 ? saved[0] : `${s.n} files`} sent to the PC`,
+      detail: (renamed ? `Saved as ${saved[0]} in Downloads` : "Saved in Downloads") +
+        (copied ? `, and copied there: Ctrl+V pastes ${s.n === 1 && !folder ? "it" : "them"}` : ""),
+      progress: 1, ok: true, act: show, onAct: showIt, hideAfter: 15000,
+    });
+  } else if (error.message === "stopped") {
+    showFileToast({ title: "Stopped", detail: saved.length && !s.paste
+      ? `${saved.length} of ${s.n} sent, in the PC's Downloads folder` : "Nothing more was sent",
+      act: show, onAct: showIt, hideAfter: 8000 });
+  } else {
+    showFileToast({ title: `Couldn't send ${baseName(list[s.i].path)}`,
+      detail: error.message + (saved.length && !s.paste ? ` (${saved.length} of ${s.n} sent)` : ""),
+      act: show, onAct: showIt });
+  }
+}
+window.addEventListener("beforeunload", (e) => { if (sending) e.preventDefault(); });
+
+function pasteFiles(files, keys) {
+  sendFiles(files.map((f) => ({ file: f, path: f.name || "pasted" })),
+    { paste: true, keys, picture: files.length === 1 && /^image\/(png|jpeg|gif|bmp|webp)$/.test(files[0].type) });
+}
+
+// Dropping files (or folders) anywhere on the page.
+const dropZone = document.getElementById("drop-zone");
+let dropTimer = 0;
+const draggingFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+function onDragOver(e) {
+  if (!draggingFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "copy";
+  dropZone.hidden = false;
+  clearTimeout(dropTimer);                        // hides once the drag has left the page
+  dropTimer = setTimeout(() => { dropZone.hidden = true; }, 300);
+}
+document.addEventListener("dragenter", onDragOver);
+document.addEventListener("dragover", onDragOver);
+document.addEventListener("drop", (e) => {
+  if (!draggingFiles(e)) return;
+  e.preventDefault();
+  clearTimeout(dropTimer);
+  dropZone.hidden = true;
+  if (sending) { setStatus("Still sending the last files", 2000); return; }
+  // What was dropped can only be read during this event; folders are read afterwards.
+  const entries = [...e.dataTransfer.items].filter((it) => it.kind === "file")
+    .map((it) => (it.webkitGetAsEntry ? it.webkitGetAsEntry() : null));
+  const files = [...e.dataTransfer.files];
+  if (!entries.length || !entries.every(Boolean)) {
+    sendFiles(files.map((file) => ({ file, path: file.name })));
+    return;
+  }
+  const folders = entries.some((en) => en.isDirectory);
+  if (folders) setStatus("Reading the folder…");
+  readEntries(entries).then((list) => {
+    if (folders) setStatus("Reading the folder…", 1);
+    sendFiles(list);
+  });
+});
+async function readEntries(entries) {
+  const out = [];
+  const fileOf = (en) => new Promise((res, rej) => en.file(res, rej));
+  async function children(dir) {
+    const reader = dir.createReader(), all = [];
+    for (;;) {
+      const some = await new Promise((res, rej) => reader.readEntries(res, rej));
+      if (!some.length) return all;
+      all.push(...some);
+    }
+  }
+  async function walk(en, prefix) {
+    if (en.isFile) {
+      try { out.push({ file: await fileOf(en), path: prefix + en.name }); } catch { /* unreadable: left out */ }
+    } else if (en.isDirectory) {
+      for (const child of await children(en).catch(() => [])) await walk(child, `${prefix}${en.name}/`);
+    }
+  }
+  for (const en of entries) await walk(en, "");
+  return out;
+}
 
 // ---------- a laptop's own keyboard -> PC keys ----------
 // With no text box focused, every key goes to the PC as it's pressed: characters are typed

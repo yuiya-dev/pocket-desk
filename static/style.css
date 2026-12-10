@@ -142,9 +142,9 @@ body.mouse #scrollstrip { display: none; }
 #order-card .order-actions button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; font-weight: 600; }
 
 /* clipboard card (📋) and the "Copied on the PC" pop-up, both just above the toolbar */
-#clip-card, #clip-toast { position: absolute; left: 50%; transform: translateX(-50%); z-index: 6;
+#clip-card, #clip-toast, #file-toast { position: absolute; left: 50%; transform: translateX(-50%); z-index: 6;
   background: #1a1f25; border: 1px solid #2c323a; box-shadow: 0 8px 30px rgba(0,0,0,.5); }
-#clip-card[hidden], #clip-toast[hidden] { display: none; }
+#clip-card[hidden], #clip-toast[hidden], #file-toast[hidden] { display: none; }
 #clip-card { width: min(calc(440px / var(--k)), calc(100% - 24px / var(--k)));
   display: flex; flex-direction: column; gap: calc(14px / var(--k));
   padding: calc(14px / var(--k)) calc(16px / var(--k)); border-radius: calc(14px / var(--k));
@@ -169,22 +169,47 @@ body.mouse #scrollstrip { display: none; }
 #clip-card .clip-row { display: flex; gap: calc(10px / var(--k)); }
 #clip-card .clip-row button { flex: 1; }
 #clip-tip { margin: 0; font-size: calc(12.5px / var(--k)); color: #9aa4b2; line-height: 1.45; }
-#clip-card button, #clip-toast button { font: inherit; font-size: calc(15px / var(--k));
+#clip-card button, #clip-toast button, #file-toast button { font: inherit; font-size: calc(15px / var(--k));
   padding: calc(10px / var(--k)) calc(14px / var(--k)); border-radius: calc(9px / var(--k));
   border: 1px solid #2c323a; background: #232930; color: inherit; cursor: pointer; }
-#clip-card button.primary, #clip-toast button.primary { background: #3b82f6; border-color: #3b82f6;
+#clip-card button.primary, #clip-toast button.primary, #file-toast button.primary { background: #3b82f6; border-color: #3b82f6;
   color: #fff; font-weight: 600; }
 #clip-card button:disabled { opacity: .4; cursor: default; }
 #clip-card button.done, #clip-toast button.done { background: #16a34a; border-color: #16a34a; color: #fff; }
-#clip-toast { display: flex; align-items: center; gap: calc(10px / var(--k));
+#clip-toast, #file-toast { display: flex; align-items: center; gap: calc(10px / var(--k));
   width: max-content; max-width: calc(100% - 24px / var(--k));
   padding: calc(8px / var(--k)) calc(8px / var(--k)) calc(8px / var(--k)) calc(14px / var(--k));
   border-radius: calc(14px / var(--k)); animation: pd-pop .18s ease-out; }
-#clip-toast .clip-toast-text { display: grid; min-width: 0; font-size: calc(13px / var(--k));
+#clip-toast .clip-toast-text, #file-toast .clip-toast-text { display: grid; min-width: 0; font-size: calc(13px / var(--k));
   line-height: 1.3; cursor: pointer; }
-#clip-toast .clip-toast-text span { color: #9aa4b2; white-space: nowrap; overflow: hidden;
+#clip-toast .clip-toast-text span, #file-toast .clip-toast-text span { color: #9aa4b2; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; max-width: calc(220px / var(--k)); }
-#clip-toast button { flex: none; white-space: nowrap; }
-#clip-toast button.ghost { background: none; border-color: transparent; color: #9aa4b2;
+#clip-toast button, #file-toast button { flex: none; white-space: nowrap; }
+#clip-toast button.ghost, #file-toast button.ghost { background: none; border-color: transparent; color: #9aa4b2;
   padding: calc(10px / var(--k)) calc(8px / var(--k)); }
 @keyframes pd-pop { from { opacity: 0; transform: translate(-50%, calc(8px / var(--k))); } }
+
+/* files: what's copied on the PC (in the 📋 card), sending progress, and the drop target */
+#clip-card .clip-files { display: grid; gap: calc(3px / var(--k)); white-space: normal; }
+#clip-card .clip-files div { display: flex; gap: calc(8px / var(--k)); min-width: 0; }
+#clip-card .clip-files span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#clip-card .clip-files em { flex: none; font-style: normal; color: #9aa4b2; }
+#clip-card .clip-files .sum { color: #9aa4b2; font-size: calc(12.5px / var(--k)); }
+#file-toast .clip-toast-text { cursor: default; min-width: min(calc(220px / var(--k)), 50vw); }
+/* these lines say what happened, so they wrap rather than get cut off */
+#file-toast .clip-toast-text span, #clip-toast.files .clip-toast-text span {
+  max-width: calc(300px / var(--k)); white-space: normal; overflow-wrap: anywhere; }
+#file-toast button:empty { display: none; }
+#file-toast .file-bar { height: calc(4px / var(--k)); margin-top: calc(6px / var(--k)); border-radius: 2px;
+  background: #2c323a; overflow: hidden; }
+#file-toast .file-bar[hidden] { display: none; }
+#file-toast .file-bar i { display: block; height: 100%; width: 0; background: #3b82f6; transition: width .2s; }
+#file-toast.ok .file-bar i { background: #16a34a; }
+#drop-zone { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; pointer-events: none;
+  background: rgba(17, 20, 24, .78); }
+#drop-zone[hidden] { display: none; }
+#drop-zone div { display: grid; gap: calc(6px / var(--k)); text-align: center; max-width: 80%;
+  padding: calc(28px / var(--k)) calc(36px / var(--k)); border-radius: calc(18px / var(--k));
+  border: 2px dashed #3b82f6; background: #1a1f25; }
+#drop-zone b { font-size: calc(20px / var(--k)); }
+#drop-zone span { color: #9aa4b2; font-size: calc(13px / var(--k)); }

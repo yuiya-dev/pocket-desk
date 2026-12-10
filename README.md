@@ -11,7 +11,9 @@ to your phone and turns your touches into mouse and keyboard input.
   can reorder and trim.
 - **Next app** steps through every open window (Alt+Tab only flips between the last two).
 - Works from a laptop's browser too: the mouse, scrolling and the keyboard go straight to the PC.
-- **Shared clipboard** (text): copy on the PC, paste on your phone or laptop, and the other way.
+- **Shared clipboard**: copy on the PC, paste on your phone or laptop, and the other way.
+- **File transfer**: download files you copy on the PC; send files to the PC by picking them,
+  dropping them on the page or pasting them.
 - Add it to your Home Screen and it runs full-screen like an app.
 - Reachable only from your own Tailscale network, behind a password.
 
@@ -113,6 +115,7 @@ The first toolbar button switches between **🖱 Trackpad** (default, precise) a
   since that's the screen Pocket Desk shows.
 - **⌨**: the phone keyboard, typing on the PC.
 - **📋**: the clipboard card (see [Clipboard](#clipboard)).
+- **📁**: send files to the PC (see [Files](#files)).
 - Enter, ⌫, Esc, Tab, arrows, Copy, Paste, Undo, Win, Close (Alt+F4), Log out.
 
 **Customize it:** long-press any toolbar button to open **Toolbar order**. The list runs top to
@@ -145,10 +148,13 @@ browser; the PC being controlled is still Windows.
   input method can work.
 - **Clipboard:** text copied on the PC is copied onto the laptop too, and Ctrl+V (⌘V) pastes
   the laptop's text on the PC. See [Clipboard](#clipboard).
+- **Files:** drop files or folders anywhere on the page to send them to the PC, or copy them
+  in the laptop's file manager and press Ctrl+V. See [Files](#files).
 
 ## Clipboard
 
-Text copied on one side can be pasted on the other. Only text is shared, not pictures or files.
+Text copied on one side can be pasted on the other. (Files: see [Files](#files). Pictures
+copied on the PC stay there.)
 
 **PC → your phone or laptop**
 
@@ -181,6 +187,41 @@ Good to know:
   clipboard. To bring a laptop's text over, use Ctrl+V.
 - Checked in a Chromium-based browser (Chrome, Edge, Brave). In Safari or Firefox on a laptop,
   text copied on the PC may come as the pop-up with a **Copy to computer** button instead.
+
+## Files
+
+**PC → your phone or laptop**
+
+Copy files or folders in File Explorer on the PC (Ctrl+C, right-click → Copy, or the toolbar's
+**Copy**). A **Copied on the PC** pop-up shows what they are, with a **Download** button; the
+**📋** card lists them too. One file downloads as it is; several, or a folder, as one zip.
+Downloads only start when you tap, and a phone or laptop can download only what you copied,
+never browse the PC.
+
+**Your phone or laptop → PC**
+
+- **📁** (or **Send files to the PC…** in the 📋 card) picks files. On an iPhone that includes
+  photos and videos.
+- **Laptop:** drop files or whole folders anywhere on the page, or copy them in its file manager
+  and press **Ctrl+V** (⌘V) on the page.
+
+A progress bar shows how it's going, with **Stop**. Picked and dropped files are saved in the
+PC's **Downloads** folder (a dropped folder keeps its folders inside) and then copied on the
+PC, so Ctrl+V there pastes them into a folder, an email or a chat. **Show on PC** opens them in
+File Explorer. Files pasted with Ctrl+V are pasted where the PC's cursor is instead, and aren't
+kept in Downloads (they wait in a temp folder for a day). A copied picture, such as a
+screenshot, pastes as a picture.
+
+Good to know:
+
+- Nothing is ever replaced: a file with a name already in Downloads arrives as
+  "name (1).ext". Names are made safe for Windows, and nothing can be saved outside Downloads.
+- The PC keeps at least 1 GB of disk free: anything bigger than that allows is refused.
+- A file that stops partway (you tapped Stop, or the phone lost signal) is removed, not left
+  half-written.
+- File names aren't written to the log.
+- Empty folders inside a dropped folder aren't sent. Files copied in other apps (attachments
+  in Outlook, say) aren't real files on disk, so they aren't offered for download.
 
 ## Settings
 
@@ -246,7 +287,7 @@ installed; remove them in **Settings → Apps** if you don't need them.
 ## Limits
 
 - Windows only; shows and controls the main monitor only.
-- No sound or file transfer. The clipboard shares text only.
+- No sound. Pictures copied on the PC aren't shared (copy the picture file instead).
 - Keep the PC unlocked: the lock screen and UAC prompts can't be controlled.
 
 ## Development

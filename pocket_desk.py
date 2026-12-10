@@ -13,14 +13,21 @@ import hmac
 import io
 import json
 import logging
+import mimetypes
 import os
+import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import webbrowser
+import zipfile
 from pathlib import Path
+from urllib.parse import quote
 
 import mss
 from aiohttp import WSMsgType, web
@@ -53,6 +60,11 @@ LOOPBACK = {"127.0.0.1", "::1"}
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 CLIP_MAX_CHARS = 500_000      # longest clipboard text shared with a phone or laptop
 MAX_MESSAGE = 2_097_152       # biggest message a phone or laptop may send (2 MB: a long paste)
+KEEP_FREE = 1 << 30           # files sent to the PC must leave at least 1 GB of disk free
+OFFER_GRACE = 1800            # files copied on the PC stay downloadable 30 min after the next copy
+SCAN_LIMIT = 20_000           # files counted (for the size shown) in a copied folder
+PASTE_DIR = Path(tempfile.gettempdir()) / "Pocket Desk pastes"   # files pasted with Ctrl+V
+BATCH_ID = re.compile(r"[A-Za-z0-9_-]{8,40}")
 
 log = logging.getLogger("pocket-desk")
 
@@ -154,6 +166,260 @@ def qr_svg(text):
         return ""
     img = qrcode.make(text, image_factory=qrcode.image.svg.SvgPathImage, box_size=8, border=2)
     return img.to_string(encoding="unicode")
+
+
+# --- files ----------------------------------------------------------------------
+# Files copied in File Explorer can be downloaded by a logged-in phone or laptop (only those:
+# nothing else on the PC can be browsed). Files sent from a phone or laptop are saved in the
+# PC's Downloads folder, never over an existing file. File names are never logged.
+
+def display_name(path):
+    p = path.rstrip("\\/")
+    return os.path.basename(p) or p.rstrip(":") or "files"     # "D:\\" -> "D"
+
+
+def _is_link(entry):
+    try:
+        return entry.is_symlink() or entry.is_junction()
+    except OSError:
+        return True
+
+
+def tree(top):
+    """Everything inside a folder, without following links: ("file", path, size), and
+    ("dir", path, 0) for each empty folder. Parts that can't be read are skipped."""
+    stack = [top]
+    while stack:
+        folder = stack.pop()
+        try:
+            with os.scandir(folder) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        if not entries:
+            yield "dir", folder, 0
+        for e in entries:
+            if _is_link(e):
+                continue
+            try:
+                if e.is_dir():
+                    stack.append(e.path)
+                elif e.is_file():
+                    yield "file", e.path, e.stat().st_size
+            except OSError:
+                continue
+
+
+def describe_files(paths):
+    """What to tell phones and laptops about files copied on the PC: (paths that still
+    exist, {items, more, count, size, over, name, zip})."""
+    deadline = time.monotonic() + 1.5
+    items, alive, count, size, over = [], [], 0, 0, False
+    for p in paths:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        alive.append(p)
+        is_dir = stat.S_ISDIR(st.st_mode)
+        if len(items) < 50:
+            items.append({"n": display_name(p), "d": 1} if is_dir
+                         else {"n": display_name(p), "s": st.st_size})
+        if not is_dir:
+            count, size = count + 1, size + st.st_size
+        elif not over:
+            for kind, _, n in tree(p):
+                if kind == "file":
+                    count, size = count + 1, size + n
+                if count >= SCAN_LIMIT or time.monotonic() > deadline:
+                    over = True           # a huge folder: "over N files"
+                    break
+    if not alive:
+        return [], None
+    zipped = len(alive) > 1 or "d" in items[0]
+    first = display_name(alive[0])
+    name = (first if not zipped else f"{first}.zip" if len(alive) == 1
+            else f"{os.path.splitext(first)[0]} and {len(alive) - 1} more.zip")
+    return alive, {"items": items, "more": len(alive) - len(items), "count": count,
+                   "size": size, "over": over, "name": name, "zip": zipped}
+
+
+def zip_entries(paths):
+    """(kind, path, name in the zip) for everything copied, folders included."""
+    used = set()
+    for p in paths:
+        top = display_name(p)
+        stem, ext = os.path.splitext(top)
+        n = 1
+        while top.lower() in used:            # two copied things with the same name
+            n += 1
+            top = f"{stem} ({n}){ext}"
+        used.add(top.lower())
+        if os.path.isdir(p):
+            for kind, full, _ in tree(p):
+                rel = os.path.relpath(full, p).replace("\\", "/")
+                arc = top if rel == "." else f"{top}/{rel}"
+                yield kind, full, arc + "/" if kind == "dir" else arc
+        elif os.path.isfile(p):
+            yield "file", p, top
+
+
+# Already-compressed files go into a zip as they are; squeezing them again only costs time.
+STORED = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".avif", ".mp4", ".mov",
+          ".m4v", ".mkv", ".webm", ".avi", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac",
+          ".zip", ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".docx", ".xlsx", ".pptx", ".jar"}
+
+
+class _Stopped(Exception):
+    """The phone or laptop stopped downloading."""
+
+
+class ZipPipe:
+    """Where the zip is written (on a worker thread): hands it on to the event loop in
+    pieces, waiting while the network catches up."""
+
+    def __init__(self, loop, queue):
+        self.loop, self.queue = loop, queue
+        self.stop = threading.Event()
+        self.buf = bytearray()
+
+    def write(self, b):
+        if self.stop.is_set():
+            raise _Stopped
+        self.buf += b
+        if len(self.buf) >= 256 * 1024:
+            self._hand_on(bytes(self.buf))
+            self.buf.clear()
+        return len(b)
+
+    def flush(self):
+        pass
+
+    def _hand_on(self, item):
+        fut = asyncio.run_coroutine_threadsafe(self.queue.put(item), self.loop)
+        while True:
+            try:
+                return fut.result(timeout=0.5)
+            except TimeoutError:
+                if self.stop.is_set():
+                    fut.cancel()
+                    raise _Stopped from None
+
+    def run(self, paths):
+        """Write the zip of these files and folders (on a worker thread)."""
+        skipped = 0
+        try:
+            with zipfile.ZipFile(self, "w", zipfile.ZIP_DEFLATED, compresslevel=1,
+                                 strict_timestamps=False) as zf:
+                for kind, full, arc in zip_entries(paths):
+                    if kind == "dir":
+                        zf.mkdir(arc)
+                        continue
+                    stored = os.path.splitext(arc)[1].lower() in STORED
+                    try:
+                        zf.write(full, arc, compress_type=zipfile.ZIP_STORED if stored else None)
+                    except (PermissionError, FileNotFoundError):
+                        skipped += 1          # in use or gone: nothing of it was written yet
+            if self.buf:
+                self._hand_on(bytes(self.buf))
+            self._hand_on(None)
+            if skipped:
+                log.info("Zip download: %d file(s) couldn't be read and were left out", skipped)
+        except _Stopped:
+            pass
+        except Exception as e:
+            log.warning("Zip download failed: %s", type(e).__name__)
+            try:
+                self._hand_on(e)
+            except _Stopped:
+                pass
+
+
+def attachment(name):
+    """Content-Disposition for a download called `name` (any language)."""
+    plain = "".join(c if 32 <= ord(c) < 127 and c not in '"\\;%' else "_" for c in name)
+    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def download_type(name):
+    """Pictures, video, sound and PDFs keep their type (phones can preview them); anything
+    else is a plain download."""
+    t = mimetypes.guess_type(name)[0] or ""
+    if t.startswith(("image/", "video/", "audio/")) and t != "image/svg+xml" or t == "application/pdf":
+        return t
+    return "application/octet-stream"
+
+
+BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+            *(f"LPT{i}" for i in range(1, 10))}
+
+
+def clean_name(part):
+    """A file or folder name made safe for Windows, or None if nothing usable is left."""
+    s = BAD_CHARS.sub("_", part).strip().rstrip(". ")
+    if not s:
+        return None
+    if s.split(".")[0].strip().upper() in RESERVED:
+        s = "_" + s
+    if len(s) > 120:
+        stem, ext = os.path.splitext(s)
+        ext = ext[:20]
+        s = stem[:120 - len(ext)].rstrip(". ") + ext
+    return s
+
+
+def clean_path(rel):
+    """"Folder/sub/file.txt" from a phone or laptop -> safe parts, or None. ".." and the
+    like are refused, so nothing can land outside the folder it's sent to."""
+    parts = [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".")]
+    if not parts or len(parts) > 32:
+        return None
+    clean = [clean_name(p) for p in parts]
+    return None if None in clean else clean
+
+
+def place(src, folder, name):
+    """Move a finished file to folder/name, or "name (1)", "(2)"... if that's taken. An
+    existing file is never replaced (Windows refuses to rename onto one)."""
+    stem, ext = os.path.splitext(name)
+    for i in range(10_000):
+        dest = os.path.join(folder, name if i == 0 else f"{stem} ({i}){ext}")
+        try:
+            os.rename(src, dest)
+            return dest
+        except FileExistsError:
+            continue
+    raise FileExistsError
+
+
+def new_folder(parent, name):
+    """Make parent/name, or "name (1)"... if taken."""
+    for i in range(10_000):
+        path = os.path.join(parent, name if i == 0 else f"{name} ({i})")
+        try:
+            os.mkdir(path)
+            return path
+        except FileExistsError:
+            continue
+    raise FileExistsError
+
+
+def clear_old_pastes():
+    """Files pasted with Ctrl+V wait in a temp folder for a day, then go."""
+    try:
+        with os.scandir(PASTE_DIR) as it:
+            old = [e.path for e in it if e.is_dir() and time.time() - e.stat().st_mtime > 86400]
+    except OSError:
+        return
+    for path in old:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+class Refused(Exception):
+    def __init__(self, status, text):
+        super().__init__(text)
+        self.status = status
 
 
 # --- screen capture ------------------------------------------------------------
@@ -291,6 +557,8 @@ class PocketDesk:
         self._clip_own = None         # ...and the one our own paste made (not news to anyone)
         self._clip_task = None        # a clipboard read in progress
         self._clip_pasting = 0        # pastes being put on the clipboard right now
+        self._offer = None            # files copied on the PC that phones and laptops may download
+        self._batches = {}            # files being sent from a phone or laptop, by batch id
         self._tasks = set()           # background jobs, kept so they aren't garbage-collected
 
     # ---- who is asking ----
@@ -516,6 +784,8 @@ class PocketDesk:
                         await self.paste(m, box)
                     elif m.get("t") == "clipget":
                         self._spawn(self.share_clipboard([box], asked=True))
+                    elif m.get("t") == "showfiles":
+                        self._spawn(self.show_sent_files(m.get("batch"), box))
                     else:
                         self.handle_input(m, box)
                     if "q" in m:
@@ -552,10 +822,11 @@ class PocketDesk:
                  ", moved to main screen" if moved else "")
         return f"{pos}  {title}" if ok else f"Couldn't switch to {title}"
 
-    # ---- clipboard (text only) ----
+    # ---- clipboard ----
     # Text copied on the PC goes to every connected phone and laptop, which offer it (or, on a
     # laptop, copy it right away); text from a phone or laptop is put on the PC's clipboard and
-    # pasted. The text itself is never logged.
+    # pasted. Files copied in File Explorer are offered for download. The text itself and file
+    # names are never logged.
     def check_clipboard(self):
         """Called every frame: share anything newly copied on the PC."""
         seq = winput.clipboard_seq()
@@ -574,15 +845,32 @@ class PocketDesk:
         task.add_done_callback(self._tasks.discard)
         return task
 
+    @staticmethod
+    def _read_clipboard():
+        seq = winput.clipboard_seq()
+        kind, value = winput.get_clipboard(CLIP_MAX_CHARS)
+        if kind == "files":
+            paths, info = describe_files(value)
+            return ("files", (paths, info), seq) if paths else ("none", None, seq)
+        return kind, value, seq
+
     async def share_clipboard(self, boxes, seq=None, asked=False):
-        kind, text = await asyncio.to_thread(winput.get_clipboard_text, CLIP_MAX_CHARS)
+        kind, value, now = await asyncio.to_thread(self._read_clipboard)
         if kind == "busy" and not asked:
             return                            # another app has it open: try again next frame
         if seq is not None:
             self._clip_seq = seq
         msg = {"t": "clip", "kind": kind}
-        if text is not None:
-            msg["s"] = text
+        if kind == "text":
+            msg["s"] = value
+        elif kind == "files":
+            paths, info = value
+            offer = self._offer
+            if not offer or offer["paths"] != paths:
+                offer = self._offer = {"id": secrets.token_urlsafe(18), "paths": paths,
+                                       "name": info["name"]}
+            offer["seq"], offer["seen"] = now, time.time()
+            msg.update(info, id=offer["id"])
         if asked:
             msg["ask"] = True                 # an answer to opening the clipboard card
         for box in (boxes if boxes is not None else list(self.clients.values())):
@@ -596,20 +884,188 @@ class PocketDesk:
             box.put_note("That's too much text to send at once")
             return
         keys = m.get("keys") if isinstance(m.get("keys"), list) else []
-        # While it's being set, the change is ours: not something to send back as "copied".
-        self._clip_pasting += 1
-        try:
-            seq = await asyncio.to_thread(winput.set_clipboard_text, text)
-            if seq is not None:
-                self._clip_own = seq
-        finally:
-            self._clip_pasting -= 1
+        seq = await self.set_own_clipboard(winput.set_clipboard_text, text)
         if seq is None:
             box.put_note("The PC's clipboard is busy (another app is using it). Try again.")
             return
         if keys:
             await asyncio.sleep(0.03)         # let clipboard watchers (Win+V history) finish
             winput.combo([str(k).lower() for k in keys][:5])
+
+    async def set_own_clipboard(self, fn, *args):
+        """Change the PC's clipboard for a phone or laptop. While it's being set, and after,
+        the change is ours: not something to send back as "copied on the PC"."""
+        self._clip_pasting += 1
+        try:
+            seq = await asyncio.to_thread(fn, *args)
+            if seq is not None:
+                self._clip_own = seq
+        finally:
+            self._clip_pasting -= 1
+        return seq
+
+    # ---- files ----
+    def _offer_open(self, offer_id):
+        """The files copied on the PC, if offer_id is theirs and they may still be downloaded:
+        while they're still copied, and for a while after something else is."""
+        o = self._offer
+        if not o or not hmac.compare_digest(o["id"], offer_id):
+            return None
+        if winput.clipboard_seq() == o["seq"] or time.time() - o["seen"] < OFFER_GRACE:
+            return o
+        return None
+
+    async def download(self, request):
+        """Files copied on the PC: one file as it is; several, or a folder, as one zip."""
+        if not self.logged_in(request):
+            raise web.HTTPForbidden(text="Log in to Pocket Desk first.")
+        offer = self._offer_open(request.match_info["id"])
+        paths = [p for p in offer["paths"] if os.path.exists(p)] if offer else []
+        if not paths:
+            raise web.HTTPNotFound(text="Those files aren't copied on the PC any more. Copy them again.")
+        headers = {"Content-Disposition": attachment(offer["name"]), "Cache-Control": "no-store",
+                   "Content-Security-Policy": "sandbox"}
+        if not offer["name"].endswith(".zip") and os.path.isfile(paths[0]):
+            headers["Content-Type"] = download_type(offer["name"])
+            log.info("Sending a copied file")
+            return web.FileResponse(paths[0], headers=headers)
+        resp = web.StreamResponse(headers={**headers, "Content-Type": "application/zip"})
+        if request.method == "HEAD":
+            return resp
+        await resp.prepare(request)
+        log.info("Sending copied files as a zip")
+        queue = asyncio.Queue(maxsize=8)
+        pipe = ZipPipe(asyncio.get_running_loop(), queue)
+        threading.Thread(target=pipe.run, args=(paths,), daemon=True).start()
+        try:
+            while (item := await queue.get()) is not None:
+                if isinstance(item, Exception):
+                    # Cut the connection so the browser sees a failed download, not a broken zip.
+                    raise RuntimeError("zip failed") from item
+                await resp.write(item)
+            await resp.write_eof()
+        except ConnectionError:
+            log.info("A download stopped partway (the phone or laptop went away)")
+        finally:
+            pipe.stop.set()
+        return resp
+
+    def _batch(self, batch_id, paste):
+        now = time.time()
+        for k in [k for k, b in self._batches.items() if now - b["used"] > 6 * 3600]:
+            del self._batches[k]
+        b = self._batches.get(batch_id)
+        if b is None:
+            if len(self._batches) >= 200:
+                del self._batches[min(self._batches, key=lambda k: self._batches[k]["used"])]
+            b = self._batches[batch_id] = {
+                "paste": paste, "base": str(PASTE_DIR / batch_id) if paste else None,
+                "tops": {}, "paths": [], "bytes": 0, "lock": asyncio.Lock()}
+            if paste:
+                self._spawn(asyncio.to_thread(clear_old_pastes))
+        b["used"] = now
+        return b
+
+    @staticmethod
+    def _open_target(b, parts, size):
+        """Where an arriving file goes (on a worker thread): (open part-file, its path, the
+        folder it ends up in). Folders sent along are made fresh: "Photos", "Photos (1)"..."""
+        if b["base"] is None:
+            b["base"] = winput.downloads_folder()
+        base = b["base"]
+        os.makedirs(base, exist_ok=True)
+        if shutil.disk_usage(base).free < size + KEEP_FREE:
+            raise Refused(507, "The PC is nearly out of disk space.")
+        folder = base
+        if len(parts) > 1:
+            top = b["tops"].get(parts[0].lower())
+            if top is None:
+                top = b["tops"][parts[0].lower()] = new_folder(base, parts[0])
+                b["paths"].append(top)
+            folder = os.path.join(top, *parts[1:-1])
+            os.makedirs(folder, exist_ok=True)
+        part = os.path.join(folder, f".{secrets.token_hex(6)}.pocketdesk-part")
+        f = open(part, "xb")
+        winput.set_hidden(part, True)         # out of sight until it has all arrived
+        return f, part, folder
+
+    async def upload(self, request):
+        """One file from a phone or laptop (the request body is the file). Saved in the PC's
+        Downloads folder, or for a Ctrl+V paste, a temp folder. After the last file of a
+        batch, everything sent in it is put on the PC's clipboard, so Ctrl+V pastes it."""
+        if not self.logged_in(request) or not self.same_origin(request):
+            return web.json_response({"ok": False, "error": "Log in to Pocket Desk again."}, status=403)
+        q = request.query
+        parts = clean_path(q.get("name", ""))
+        size = int(q["size"]) if re.fullmatch(r"[0-9]{1,15}", q.get("size", "")) else -1
+        if (not BATCH_ID.fullmatch(q.get("batch", "")) or parts is None or size < 0
+                or request.content_length not in (None, size)):
+            return web.json_response({"ok": False, "error": "That file's name or size didn't make sense."},
+                                     status=400)
+        b = self._batch(q["batch"], q.get("paste") == "1")
+        f = part = None
+        done = False
+        try:
+            async with b["lock"]:
+                f, part, folder = await asyncio.to_thread(self._open_target, b, parts, size)
+            got, buf = 0, bytearray()
+            async for chunk in request.content.iter_chunked(1 << 20):
+                got += len(chunk)
+                if got > size:
+                    raise Refused(400, "More arrived than the file's size.")
+                buf += chunk
+                if len(buf) >= 4 << 20:
+                    await asyncio.to_thread(f.write, buf)
+                    del buf[:]
+            if buf:
+                await asyncio.to_thread(f.write, buf)
+            await asyncio.to_thread(f.close)
+            if got != size:
+                raise Refused(400, "The file didn't arrive in full. Try again.")
+            winput.set_hidden(part, False)
+            dest = await asyncio.to_thread(place, part, folder, parts[-1])
+            done = True
+        except Refused as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=e.status)
+        except ConnectionError:
+            log.info("A file stopped arriving partway (the phone or laptop went away)")
+            return web.Response(status=400)   # nobody left to read this
+        except Exception as e:
+            log.warning("Receiving a file failed: %s", type(e).__name__)   # (not its name)
+            return web.json_response({"ok": False, "error": "The PC couldn't save that file."}, status=500)
+        finally:
+            if not done:
+                if f:
+                    f.close()
+                if part:
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
+        if len(parts) == 1:
+            b["paths"].append(dest)
+        b["bytes"] += size
+        copied = False
+        if q.get("last") == "1" and b["paths"]:
+            picture = dest if q.get("picture") == "1" and len(b["paths"]) == 1 else None
+            copied = await self.set_own_clipboard(winput.set_clipboard_files, list(b["paths"]),
+                                                  picture) is not None
+            log.info("Received %d item(s), %.1f MB, from a phone or laptop%s", len(b["paths"]),
+                     b["bytes"] / 1e6, " for pasting" if b["paste"] else "")
+        return web.json_response({"ok": True, "name": os.path.basename(dest), "copied": copied})
+
+    async def show_sent_files(self, batch_id, box):
+        """Show on PC: File Explorer opens at the files just sent, with them selected."""
+        b = self._batches.get(batch_id) if isinstance(batch_id, str) else None
+        paths = [p for p in b["paths"] if os.path.exists(p)] if b and not b["paste"] else []
+        if not paths:
+            box.put_note("Those files aren't there any more")
+            return
+        try:
+            await asyncio.to_thread(winput.show_files, paths)
+        except Exception as e:
+            log.warning("Showing files failed: %s", type(e).__name__)
+            box.put_note("Couldn't open File Explorer on the PC")
 
     def release_mods(self):
         winput.hold(self._held_mods, False)
@@ -700,6 +1156,8 @@ async def run(cfg, config_path, open_browser):
     app.router.add_post("/login", desk.login)
     app.router.add_get("/logout", desk.logout)
     app.router.add_get("/ws", desk.websocket)
+    app.router.add_get("/files/{id}/{name}", desk.download)
+    app.router.add_post("/upload", desk.upload)
     for name, ctype in STATIC_FILES.items():
         app.router.add_get("/" + name, static_file(name, ctype))
 
