@@ -281,6 +281,7 @@ class PocketDesk:
         self._phone_url = None
         self._win_order = []          # Next app button: fixed cycling order
         self._win_used = 0.0
+        self._held_mods = []          # Shift/Ctrl/Alt held down for a mouse press (Shift+drag)
 
     # ---- who is asking ----
     @staticmethod
@@ -506,6 +507,7 @@ class PocketDesk:
                     log.exception("Bad input message")
         finally:
             sender.cancel()
+            self.release_mods()       # never leave Shift or Ctrl stuck down on the PC
             self.clients.pop(ws, None)
             self._update_awake()
             log.info("Phone disconnected")
@@ -533,6 +535,10 @@ class PocketDesk:
                  ", moved to main screen" if moved else "")
         return f"{pos}  {title}" if ok else f"Couldn't switch to {title}"
 
+    def release_mods(self):
+        winput.hold(self._held_mods, False)
+        self._held_mods = []
+
     def handle_input(self, m, box=None):
         t = m.get("t")
         # Touch mode sends a position with every action; trackpad mode leaves it out
@@ -541,20 +547,30 @@ class PocketDesk:
             x, y = self.screen.to_screen(m.get("x", 0), m.get("y", 0))
             winput.move(x, y)
         b = m.get("b", "left")
+        # A mouse on a laptop can click with Shift, Ctrl or Alt held (select a range, add to
+        # a selection); the keys are held for the click, or from a press until its release.
+        mods = m.get("mods") if isinstance(m.get("mods"), list) else []
+        mods = [k for k in winput.MODIFIERS if k in mods]
         if t == "moveby":
             self.screen.move_by(float(m.get("dx", 0)), float(m.get("dy", 0)))  # pixels
         elif t == "click":
+            winput.hold(mods, True)
             winput.click(b, m.get("n", 1))
+            winput.hold(mods, False)
         elif t == "down":
+            new = [k for k in mods if k not in self._held_mods]
+            winput.hold(new, True)
+            self._held_mods += new
             winput.button(b, True)
         elif t == "up":
             winput.button(b, False)
+            self.release_mods()
         elif t == "wheel":
             winput.wheel(int(m.get("dy", 0)), int(m.get("dx", 0)))
         elif t == "text":
             winput.type_text(str(m.get("s", ""))[:2000])
         elif t == "key":
-            winput.combo([str(k).lower() for k in m.get("keys", [])][:4])
+            winput.combo([str(k).lower() for k in m.get("keys", [])][:5])
         elif t == "hello":
             # Screen numbers from the phone (helps when a phone browser zooms the page).
             keys = ("sw", "sh", "iw", "ih", "cw", "vw", "vh", "vs", "dpr", "k")

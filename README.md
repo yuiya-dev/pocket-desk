@@ -10,11 +10,13 @@ to your phone and turns your touches into mouse and keyboard input.
 - Phone keyboard types on the PC (any language), plus a toolbar of keys and shortcuts that you
   can reorder and trim.
 - **Next app** steps through every open window (Alt+Tab only flips between the last two).
+- Works from a laptop's browser too: the mouse, scrolling and the keyboard go straight to the PC.
 - Add it to your Home Screen and it runs full-screen like an app.
 - Reachable only from your own Tailscale network, behind a password.
 
 Tested on Windows 11 with an iPhone (Safari and Brave). Android browsers should work but are
-untested.
+untested. Laptop use was checked in a Chromium-based browser on Windows; Macs, Safari and
+Firefox are untested.
 
 ## How it works
 
@@ -118,6 +120,28 @@ last visible one can't be hidden, so the card stays reachable), **⤒** sends on
 
 Toolbar order, hidden buttons, mode, speed and zoom are saved on the phone and survive a
 refresh. (Safari and a Home Screen app keep separate copies.)
+
+## From a laptop or desktop
+
+Open the same phone address in the other computer's browser. That computer needs Tailscale,
+signed in to the same account. It can run Windows, macOS or anything else with a modern
+browser; the PC being controlled is still Windows.
+
+- **Mouse:** points straight at the picture (in either mode). Left, right and middle click,
+  double-click and drag work as on the PC, and Shift, Ctrl or Alt held during a click go with
+  it. The back and forward buttons act as the browser's back and forward on the PC.
+- **Scrolling:** the wheel and two-finger touchpad scrolling scroll the PC; Shift + wheel
+  scrolls sideways.
+- **Zoom:** pinch on the touchpad, or Ctrl + wheel, zooms the picture (not the PC).
+- **Keyboard:** keys and shortcuts go to the PC as you press them (Ctrl+C, Ctrl+S, F5,
+  Shift+Enter...). On a Mac, ⌘ acts as Ctrl.
+- **Kept by the laptop itself:** a few shortcuts are handled by the laptop and its browser
+  before the page sees them: Alt+Tab, the Windows key and usually Ctrl+W / T / N (⌘Tab, ⌘Q
+  and ⌘W on a Mac). Alt+F4 on a Windows laptop closes the browser. Use the toolbar's
+  **Next app**, **Win** and **Close** buttons for those.
+- **Chinese and other input-method languages:** click **⌨** and type in its box, where the
+  input method can work.
+- The two computers' clipboards aren't shared: Ctrl+V pastes what was copied on the PC.
 
 ## Settings
 

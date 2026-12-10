@@ -101,6 +101,8 @@ body.setup .link { background: none; border: 0; color: #9aa4b2; padding: 0; font
 #scrollstrip i { flex: 1; width: calc(4px / var(--k)); margin: calc(8px / var(--k)) 0; border-radius: 2px; background: rgba(255,255,255,.38); }
 #scrollstrip.active { background: linear-gradient(to left, rgba(59,130,246,.45), rgba(59,130,246,0)); }
 #scrollstrip.active i { background: rgba(255,255,255,.6); }
+/* A mouse has a wheel; the strip would only cover the right edge of the PC screen. */
+body.mouse #scrollstrip { display: none; }
 
 /* toolbar order card (long-press a toolbar button) */
 #bar { position: relative; }

@@ -76,12 +76,19 @@ VK = {
     "printscreen": 0x2C, "insert": 0x2D, "delete": 0x2E, "win": 0x5B,
     "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74, "f6": 0x75,
     "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
+    "apps": 0x5D, "browserback": 0xA6, "browserforward": 0xA7,
+    # Punctuation keys, named by their US-layout character (for shortcuts like Ctrl+/).
+    ";": 0xBA, "=": 0xBB, ",": 0xBC, "-": 0xBD, ".": 0xBE, "/": 0xBF, "`": 0xC0,
+    "[": 0xDB, "\\": 0xDC, "]": 0xDD, "'": 0xDE,
 }
 for _c in "abcdefghijklmnopqrstuvwxyz0123456789":
     VK[_c] = ord(_c.upper())
 
+# Modifiers a mouse click can be sent with (Shift+click, Ctrl+click).
+MODIFIERS = ("ctrl", "shift", "alt")
+
 # These need the "extended key" flag or Windows treats them as numpad keys.
-EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B}
+EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5D, 0xA6, 0xA7}
 
 BUTTONS = {
     "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -156,17 +163,24 @@ def type_text(text):
         _send(*events)
 
 
+def _vk_event(code, up):
+    flags = KEYEVENTF_EXTENDEDKEY if code in EXTENDED else 0
+    return _key(code, flags=flags | (KEYEVENTF_KEYUP if up else 0))
+
+
 def combo(names):
     """Press keys in order, release in reverse, e.g. ["ctrl", "c"]."""
     codes = [VK[n] for n in names if n in VK]
     if not codes:
         return
-    down = [_key(c, flags=KEYEVENTF_EXTENDEDKEY if c in EXTENDED else 0) for c in codes]
-    up = [
-        _key(c, flags=KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if c in EXTENDED else 0))
-        for c in reversed(codes)
-    ]
-    _send(*down, *up)
+    _send(*[_vk_event(c, False) for c in codes], *[_vk_event(c, True) for c in reversed(codes)])
+
+
+def hold(names, down):
+    """Press (down=True) or release keys without the other half, e.g. Shift during a click."""
+    codes = [VK[n] for n in names if n in VK]
+    if codes:
+        _send(*[_vk_event(c, not down) for c in (codes if down else reversed(codes))])
 
 
 # --- process settings -------------------------------------------------------

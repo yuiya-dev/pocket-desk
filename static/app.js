@@ -4,6 +4,8 @@
 //   two-finger tap = right click, hold then slide = drag.
 // Touch mode: tap where you want to click, long press = right click, drag = mouse drag.
 // Both: two-finger drag = scroll, pinch = zoom, 🔍 cycles zoom and follows the pointer.
+// From a laptop or desktop browser, a mouse or touchpad points straight at the picture and
+// the keyboard types on the PC (see "mouse and touchpad" and "a laptop's own keyboard").
 "use strict";
 
 const stage = document.getElementById("stage");
@@ -19,6 +21,8 @@ let ws = null;
 let failures = 0;
 let mode = localStorage.getItem("pdMode") || "trackpad";
 let speed = Math.min(3, Math.max(0.3, parseFloat(localStorage.getItem("pdSpeed")) || 1));
+// On a Mac, ⌘ is what Ctrl is on Windows (⌘C copies), so it's sent as Ctrl.
+const isMac = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform || navigator.platform || "");
 
 // ---------- status ----------
 let statusTimer = null;
@@ -77,6 +81,7 @@ function send(msg) {
 // (our newer moves are still on the way), so it's ignored instead of yanking the pointer back.
 const cur = { x: 0.5, y: 0.5, w: 1920, h: 1080, known: false };
 let seq = 0;
+let mouseOver = false;          // a laptop's own pointer is on the picture: no drawn copy needed
 
 function onText(m) {
   if (m.t === "note") { setStatus(m.s, 1800); return; }
@@ -89,7 +94,7 @@ function onText(m) {
 }
 
 function drawCursor() {
-  if (!cur.known || !canvas.width) { cursorEl.hidden = true; return; }
+  if (!cur.known || !canvas.width || mouseOver) { cursorEl.hidden = true; return; }
   const r = canvas.getBoundingClientRect(), s = stage.getBoundingClientRect();
   cursorEl.hidden = false;
   cursorEl.style.transform =
@@ -264,11 +269,15 @@ function queueRel(dx, dy) {
 // Windows counts 120 wheel units per notch; apps that scroll smoothly use the small steps.
 const SCROLL_GAIN = 2.4;          // wheel units per phone pixel
 function queueWheel(dxPx, dyPx, at) {
+  // fingers up -> content up (natural scrolling)
+  addWheel(-dxPx * SCROLL_GAIN * pageK, dyPx * SCROLL_GAIN * pageK, at);
+}
+// Windows wheel units: up / right are positive.
+function addWheel(ux, uy, at) {
   if (!pendWheel || pendWheel.atKey !== JSON.stringify(at)) {
     pendWheel = { x: 0, y: 0, at, atKey: JSON.stringify(at) };
   }
-  pendWheel.y += dyPx * SCROLL_GAIN * pageK;     // fingers up -> content up (natural scrolling)
-  pendWheel.x += -dxPx * SCROLL_GAIN * pageK;
+  pendWheel.x += ux; pendWheel.y += uy;
   queueFlush();
 }
 
@@ -310,6 +319,7 @@ function pointerGain(d, dt) {
 }
 
 stage.addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "mouse") { onMouse(e); return; }
   try { stage.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
   pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
   const now = performance.now();
@@ -339,6 +349,7 @@ stage.addEventListener("pointerdown", (e) => {
 });
 
 stage.addEventListener("pointermove", (e) => {
+  if (e.pointerType === "mouse") { onMouse(e); return; }
   if (!pts.has(e.pointerId) || !g) return;
   pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
   const p = pts.get(e.pointerId), now = performance.now();
@@ -408,6 +419,7 @@ stage.addEventListener("pointermove", (e) => {
 });
 
 function endPointer(e) {
+  if (e.pointerType === "mouse") { onMouse(e); return; }
   if (!pts.has(e.pointerId)) return;
   const p = pts.get(e.pointerId);
   pts.delete(e.pointerId);
@@ -484,6 +496,92 @@ function endStrip(e) {
 }
 strip.addEventListener("pointerup", endStrip);
 strip.addEventListener("pointercancel", endStrip);
+
+// ---------- mouse and touchpad (laptop / desktop browsers) ----------
+// A mouse points straight at the picture in either mode: moving it moves the PC's pointer,
+// and its buttons are the PC's buttons (left, right, middle; back / forward act as the
+// browser keys). Shift, Ctrl and Alt held during a click go with it (Shift+click selects a
+// range). The wheel and two-finger touchpad scrolling scroll the PC; pinching the touchpad
+// (browsers report it as Ctrl + wheel) or Ctrl + wheel zooms the picture.
+const MOUSE_BUTTONS = [[1, "left"], [2, "right"], [4, "middle"]];
+const MOUSE_HELP = "Mouse & keyboard: point, click, scroll and type straight on the PC · pinch or Ctrl + scroll zooms the picture";
+let mouseHeld = 0;              // buttons held down on the PC, as a PointerEvent.buttons mask
+
+function mouseMods(e) {
+  const mods = [];
+  if (e.ctrlKey || (isMac && e.metaKey)) mods.push("ctrl");
+  if (e.shiftKey) mods.push("shift");
+  if (e.altKey) mods.push("alt");
+  return mods;
+}
+// Press or release whatever changed: a second button can go down while one is held, and the
+// browser reports that as a move, not a new press.
+function mouseButtons(e) {
+  const now = e.buttons & 7;
+  if (now === mouseHeld) return;
+  flushMoves();
+  const at = toNorm(e.clientX, e.clientY), mods = mouseMods(e);
+  for (const [bit, b] of MOUSE_BUTTONS) {
+    if ((now & bit) && !(mouseHeld & bit)) send({ t: "down", b, ...at, mods });
+    else if (!(now & bit) && (mouseHeld & bit)) send({ t: "up", b, ...at });
+  }
+  mouseHeld = now;
+}
+// The browser lost track of the mouse (switched away mid-drag): never leave a button down.
+function releaseMouse() {
+  for (const [bit, b] of MOUSE_BUTTONS) if (mouseHeld & bit) send({ t: "up", b });
+  mouseHeld = 0;
+}
+window.addEventListener("blur", releaseMouse);
+
+function onMouse(e) {
+  if (!document.body.classList.contains("mouse")) {
+    document.body.classList.add("mouse");          // hides the phone's scroll strip
+    if (!localStorage.getItem("pdSeenMouseHelp")) {
+      localStorage.setItem("pdSeenMouseHelp", "1");
+      setStatus(MOUSE_HELP, 6000);
+    }
+  }
+  if (e.type === "pointerdown") {
+    if (e.button === 3 || e.button === 4) {        // the mouse's back / forward buttons
+      e.preventDefault();
+      send({ t: "key", keys: [e.button === 3 ? "browserback" : "browserforward"] });
+      return;
+    }
+    try { stage.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
+    glide = null;
+  }
+  if (e.type === "pointermove" || e.type === "pointerdown") {
+    mouseOver = true;
+    queueAbs({ x: e.clientX, y: e.clientY });
+  }
+  if (e.type !== "pointermove" || e.button !== -1) mouseButtons(e);
+}
+stage.addEventListener("pointerleave", (e) => {
+  if (e.pointerType !== "mouse") return;
+  mouseOver = false; drawCursor();
+});
+// Without this, the back / forward buttons would take the browser off this page.
+for (const type of ["mouseup", "pointerup", "auxclick"]) {
+  stage.addEventListener(type, (e) => { if (e.button === 3 || e.button === 4) e.preventDefault(); });
+}
+
+stage.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  glide = null;
+  const unit = e.deltaMode === 1 ? 100 / 3 : e.deltaMode === 2 ? 800 : 1;   // lines, pages -> px
+  let dx = e.deltaX * unit, dy = e.deltaY * unit;
+  if (e.ctrlKey) {
+    const sr = stage.getBoundingClientRect(), at = toNorm(e.clientX, e.clientY);
+    const step = Math.max(-50, Math.min(50, dy));  // a wheel notch is ~100: zoom ~1.6x per notch
+    const z = Math.min(6, Math.max(1, view.zoom * Math.exp(-step * 0.01)));
+    zoomTo(z, at.x, at.y, e.clientX - sr.left, e.clientY - sr.top);
+    return;
+  }
+  if (e.shiftKey && !dx) { dx = dy; dy = 0; }       // Shift + wheel scrolls sideways
+  // A wheel notch is ~100 px in a browser and 120 units in Windows, where down is negative.
+  addWheel(dx * 1.2, -dy * 1.2, {});
+}, { passive: false });
 
 function smartZoom(at) {
   const target = at || { x: cur.x, y: cur.y };
@@ -760,10 +858,67 @@ kbd.addEventListener("input", () => {
   if (kbd.value !== SENTINEL) resetKbd();
 });
 kbd.addEventListener("keydown", (e) => {
-  // Physical keyboards (e.g. Bluetooth) report real keys.
-  const map = { Escape: "esc", Tab: "tab", ArrowLeft: "left", ArrowRight: "right",
-                ArrowUp: "up", ArrowDown: "down", Delete: "delete", Home: "home", End: "end" };
-  if (map[e.key]) { e.preventDefault(); send({ t: "key", keys: [map[e.key]] }); }
+  // A real keyboard (Bluetooth on a phone, or a laptop's) also reports shortcuts and keys
+  // that aren't text; those go as keys. Text, Enter and Backspace go through the typing above.
+  if (e.isComposing || composing) return;
+  const k = pcKey(e);
+  if (!k || k.text) return;
+  const last = k.keys[k.keys.length - 1];
+  const shortcut = k.keys.some((n) => n === "ctrl" || n === "alt" || n === "win");
+  if (!shortcut && (last === "enter" || last === "backspace" || last === "space")) return;
+  e.preventDefault();
+  send({ t: "key", keys: k.keys });
+});
+
+// ---------- a laptop's own keyboard -> PC keys ----------
+// With no text box focused, every key goes to the PC as it's pressed: characters are typed
+// as text (so any keyboard layout works), other keys and shortcuts are pressed as keys, and
+// the browser's own shortcuts (Ctrl+S, F5, Space to scroll...) are kept out of the way.
+// The laptop's system keeps a few for itself (Alt+Tab, the Windows key, Ctrl+W / T / N):
+// the toolbar's Next app, Win and Close buttons cover those. Typing in Chinese or another
+// input-method language needs the ⌨ box, where the input method can work.
+const NAMED_KEYS = { Enter: "enter", Backspace: "backspace", Tab: "tab", Escape: "esc",
+  Delete: "delete", Insert: "insert", Home: "home", End: "end", PageUp: "pageup",
+  PageDown: "pagedown", ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up",
+  ArrowDown: "down", ContextMenu: "apps", Pause: "pause", PrintScreen: "printscreen", " ": "space" };
+for (let i = 1; i <= 12; i++) NAMED_KEYS[`F${i}`] = `f${i}`;
+// Where the key is on a US keyboard, for shortcuts whose character isn't plain ASCII
+// (Ctrl+Shift+1 reports "!", Option+A on a Mac reports "å").
+const CODE_KEYS = { Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]", Backslash: "\\",
+  Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/", Backquote: "`" };
+for (const c of "ABCDEFGHIJKLMNOPQRSTUVWXYZ") CODE_KEYS[`Key${c}`] = c.toLowerCase();
+for (let d = 0; d <= 9; d++) CODE_KEYS[`Digit${d}`] = String(d);
+const NOT_SENT = new Set(["Shift", "Control", "Alt", "AltGraph", "Meta", "OS", "Fn", "CapsLock",
+  "NumLock", "ScrollLock", "Process", "Dead", "Unidentified"]);
+
+// What a key press means on the PC: { text } to type, { keys } to press, or null.
+function pcKey(e) {
+  const key = e.key || "";
+  if (e.isComposing || NOT_SENT.has(key)) return null;
+  // AltGr (Ctrl+Alt on Windows) makes characters on many layouts: AltGr+Q = @ is text.
+  const altGr = e.getModifierState && e.getModifierState("AltGraph");
+  const mods = [];
+  if ((e.ctrlKey && !altGr) || (isMac && e.metaKey)) mods.push("ctrl");
+  if (e.altKey && !altGr) mods.push("alt");
+  if (e.metaKey && !isMac) mods.push("win");
+  const char = [...key].length === 1;
+  if (char && !mods.length) return key === " " ? { keys: ["space"] } : { text: key };
+  if (e.shiftKey) mods.push("shift");
+  let name = NAMED_KEYS[key];
+  if (!name && char) {
+    const k = key.toLowerCase();
+    name = /^[a-z0-9;=,\-.\/`[\]\\']$/.test(k) ? k : CODE_KEYS[e.code];
+  }
+  return name ? { keys: [...mods, name] } : null;
+}
+
+document.addEventListener("keydown", (e) => {
+  // The ⌨ box and the speed slider handle their own keys.
+  if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
+  const k = pcKey(e);
+  if (k && k.text) send({ t: "text", s: k.text });
+  else if (k) send({ t: "key", keys: k.keys });
+  e.preventDefault();
 });
 
 setMode(mode, !localStorage.getItem("pdSeenHelp2"));
