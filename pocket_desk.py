@@ -424,33 +424,67 @@ class Refused(Exception):
 
 # --- screen capture ------------------------------------------------------------
 
+def screen_label(mon, screens):
+    """"Screen 2 of 2 (right, main)"."""
+    i, n = screens.index(mon), len(screens)
+    where = []
+    if n == 2:
+        side_by_side = screens[0]["left"] != screens[1]["left"]
+        where.append(("left", "right")[i] if side_by_side else ("top", "bottom")[i])
+    if mon["primary"]:
+        where.append("main")
+    return f"Screen {i + 1} of {n}" + (f" ({', '.join(where)})" if where else "")
+
+
 class Screen:
-    """Captures the main monitor on one dedicated thread (mss is not thread-safe)."""
+    """Captures one of the PC's screens (the main one, unless a phone or laptop picked
+    another) on one dedicated thread (mss is not thread-safe)."""
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self._sct = None
         self.monitor = None
+        self.screens = []         # the PC's screens, left to right, as last seen
+        self.want = None          # device name of the screen picked to show (None = main)
 
     @staticmethod
-    def _pick_primary(monitors):
-        # monitors[0] is all screens combined; the rest are in no fixed order.
-        screens = monitors[1:]
+    def pick(screens, want):
+        """The screen to show: the one picked, while it's still there; else the main one."""
         for mon in screens:
-            if mon.get("is_primary"):
+            if mon["device"] == want:
                 return mon
-        for mon in screens:  # the main monitor always starts at (0, 0)
-            if mon["left"] == 0 and mon["top"] == 0:
-                return mon
-        return screens[0]
+        return next((m for m in screens if m["primary"]), screens[0] if screens else None)
+
+    def show(self, mon, screens):
+        """Show this screen from now on. The pointer comes along if it's on another one, so
+        it's in sight (and the trackpad moves it from there)."""
+        self.want = mon["device"]
+        self.monitor, self.screens = mon, screens
+        x, y = winput.cursor_pos()
+        if not (mon["left"] <= x < mon["left"] + mon["width"]
+                and mon["top"] <= y < mon["top"] + mon["height"]):
+            winput.move(mon["left"] + mon["width"] // 2, mon["top"] + mon["height"] // 2)
+
+    def state(self):
+        """{"t": "screens"} for phones and laptops: how many screens, which one is shown."""
+        mon, screens = self.monitor, self.screens
+        i = screens.index(mon) if mon in screens else 0
+        return {"t": "screens", "n": len(screens), "i": i,
+                "label": screen_label(mon, screens) if mon in screens else ""}
 
     def _grab(self):
         if self._sct is None:
             self._sct = (getattr(mss, "MSS", None) or mss.mss)()
-        mon = self._pick_primary(self._sct.monitors)
-        self.monitor = mon
-        shot = self._sct.grab(mon)
+        want = self.want
+        screens = winput.monitors()
+        mon = self.pick(screens, want)
+        if mon is None:               # (Windows listed no screens: shouldn't happen)
+            mon = dict(self._sct.monitors[1 if len(self._sct.monitors) > 1 else 0],
+                       primary=True, device="")
+        if self.want == want:         # (not switched to another screen meanwhile)
+            self.monitor, self.screens = mon, screens
+        shot = self._sct.grab({k: mon[k] for k in ("left", "top", "width", "height")})
         img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
         if img.width > self.cfg["max_width"]:
             h = round(img.height * self.cfg["max_width"] / img.width)
@@ -559,6 +593,7 @@ class PocketDesk:
         self._clip_pasting = 0        # pastes being put on the clipboard right now
         self._offer = None            # files copied on the PC that phones and laptops may download
         self._batches = {}            # files being sent from a phone or laptop, by batch id
+        self._screens_msg = None      # the PC's screens as phones and laptops were last told
         self._tasks = set()           # background jobs, kept so they aren't garbage-collected
 
     # ---- who is asking ----
@@ -690,7 +725,7 @@ class PocketDesk:
 
     # ---- streaming ----
     def cursor_state(self):
-        """Where the PC's mouse pointer is, as 0..1 of the main monitor (None if off it)."""
+        """Where the PC's mouse pointer is, as 0..1 of the screen shown (None if off it)."""
         nx, ny = self.screen.from_screen(*winput.cursor_pos())
         if nx is None:
             return None
@@ -719,6 +754,7 @@ class PocketDesk:
                 frame = None
                 await asyncio.sleep(1)
             self.check_clipboard()
+            self.announce_screens()           # a screen plugged in or unplugged
             cursor = self.cursor_state()
             for box in list(self.clients.values()):
                 if frame:
@@ -730,7 +766,36 @@ class PocketDesk:
             await asyncio.sleep(max(0, interval - (time.perf_counter() - started)))
         self.broadcaster = None
         self._clip_seq = None
+        self._screens_msg = None
         self._update_awake()
+
+    def announce_screens(self, boxes=None):
+        """Tell phones and laptops how many screens the PC has and which one they see (the
+        🖥 button), when that changes; or tell `boxes` (just connected) right away."""
+        state = self.screen.state()
+        if not state["n"]:
+            return
+        if boxes is None:
+            if state == self._screens_msg:
+                return
+            self._screens_msg = state
+            boxes = list(self.clients.values())
+        for box in boxes:
+            box.put_message(state)
+
+    def next_screen(self, step):
+        """🖥 button: show the PC's next screen."""
+        screens = winput.monitors()
+        if len(screens) < 2:
+            self.announce_screens()
+            return "This PC has one screen"
+        cur = self.screen.monitor or {}
+        i = next((k for k, m in enumerate(screens) if m["device"] == cur.get("device")), -1)
+        mon = screens[(i + step) % len(screens)]
+        self.screen.show(mon, screens)
+        self.announce_screens()
+        log.info("Showing screen %d of %d", screens.index(mon) + 1, len(screens))
+        return screen_label(mon, screens)
 
     def _update_awake(self):
         winput.keep_awake(system=self.cfg["keep_awake"], display=bool(self.clients))
@@ -766,6 +831,8 @@ class PocketDesk:
         cursor = self.cursor_state()
         if cursor:
             self.send_cursor(box, cursor)
+        if self._screens_msg:
+            self.announce_screens([box])
         self.clients[ws] = box
         self._update_awake()
         if self.broadcaster is None:
@@ -815,12 +882,22 @@ class PocketDesk:
         fg = winput.foreground_window()
         i = order.index(fg) if fg in order else -1
         target = order[(i + step) % len(order)]
-        ok, moved = winput.activate_window(target)
+        ok = winput.activate_window(target)
         title = winput.window_title(target) or "window"
         pos = f"{order.index(target) + 1}/{len(order)}"
+        # A window on the PC's other screen: show that screen (rather than move the window).
+        where = ""
+        device = winput.window_screen(target) if ok else None
+        if device and device != (self.screen.monitor or {}).get("device"):
+            screens = winput.monitors()
+            mon = next((m for m in screens if m["device"] == device), None)
+            if mon and len(screens) > 1:
+                self.screen.show(mon, screens)
+                self.announce_screens()
+                where = f"  · screen {screens.index(mon) + 1}"
         log.info("Switched to window %s (%s)%s", pos, "ok" if ok else "blocked",
-                 ", moved to main screen" if moved else "")
-        return f"{pos}  {title}" if ok else f"Couldn't switch to {title}"
+                 ", on the other screen" if where else "")
+        return f"{pos}  {title}{where}" if ok else f"Couldn't switch to {title}"
 
     # ---- clipboard ----
     # Text copied on the PC goes to every connected phone and laptop, which offer it (or, on a
@@ -1110,6 +1187,10 @@ class PocketDesk:
             log.debug("Phone screen: %s", info)
         elif t == "window":
             note = self.switch_window(-1 if m.get("dir") == -1 else 1)
+            if box:
+                box.put_note(note)
+        elif t == "screen":
+            note = self.next_screen(-1 if m.get("dir") == -1 else 1)
             if box:
                 box.put_note(note)
 

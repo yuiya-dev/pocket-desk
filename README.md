@@ -10,6 +10,7 @@ to your phone and turns your touches into mouse and keyboard input.
 - Phone keyboard types on the PC (any language), plus a toolbar of keys and shortcuts that you
   can reorder and trim.
 - **Next app** steps through every open window (Alt+Tab only flips between the last two).
+- **More than one screen?** 🖥 switches between them, and Next app follows an app to its screen.
 - Works from a laptop's browser too: the mouse, scrolling and the keyboard go straight to the PC.
 - **Shared clipboard**: copy on the PC, paste on your phone or laptop, and the other way.
 - **File transfer**: download files you copy on the PC; send files to the PC by picking them,
@@ -111,8 +112,10 @@ The first toolbar button switches between **🖱 Trackpad** (default, precise) a
 - **🎚 Speed**: trackpad speed, 0.3x to 3x.
 - **🔍**: cycles 1x → 2x → 3x zoom around the pointer, following it as it moves.
 - **Next app ⇥**: brings the next open window to the front and shows its name, e.g. "3/5 Notepad".
-  Minimized windows are restored; a window on another monitor is moved onto the main one,
-  since that's the screen Pocket Desk shows.
+  Minimized windows are restored. If the window is on the PC's other screen, the picture
+  switches to that screen.
+- **🖥 1/2**: on a PC with two or more screens, shows the next one (left to right). Pocket Desk
+  starts on the main screen. A screen plugged in or unplugged shows up by itself.
 - **⌨**: the phone keyboard, typing on the PC.
 - **📋**: the clipboard card (see [Clipboard](#clipboard)).
 - **📁**: send files to the PC (see [Files](#files)).
@@ -286,7 +289,7 @@ installed; remove them in **Settings → Apps** if you don't need them.
 
 ## Limits
 
-- Windows only; shows and controls the main monitor only.
+- Windows only. Shows one screen at a time (🖥 switches).
 - No sound. Pictures copied on the PC aren't shared (copy the picture file instead).
 - Keep the PC unlocked: the lock screen and UAC prompts can't be controlled.
 

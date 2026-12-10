@@ -88,6 +88,7 @@ let mouseOver = false;          // a laptop's own pointer is on the picture: no 
 function onText(m) {
   if (m.t === "note") { setStatus(m.s, 1800); return; }
   if (m.t === "clip") { onClip(m); return; }
+  if (m.t === "screens") { onScreens(m); return; }
   if (m.t !== "cursor") return;
   cur.w = m.w || cur.w; cur.h = m.h || cur.h;
   if (m.q !== undefined && m.q < seq) return;
@@ -620,10 +621,21 @@ document.getElementById("bar").addEventListener("click", (e) => {
   }
   else if (btn.dataset.act === "speed") toggleSpeedPanel();
   else if (btn.dataset.act === "nextwin") send({ t: "window", dir: 1 });
+  else if (btn.dataset.act === "screen") send({ t: "screen", dir: 1 });
   else if (btn.dataset.act === "kbd") toggleKeyboard();
   else if (btn.dataset.act === "clip") toggleClipCard();
   else if (btn.dataset.act === "files") pickFiles();
 });
+
+// ---------- the PC's screens ----------
+// 🖥 is on the toolbar only when the PC has more than one screen: it shows the next one
+// ("🖥 2/2"). Next app also switches screens when the app it brings up is on the other one.
+const screenBtn = document.querySelector('[data-act="screen"]');
+function onScreens(m) {
+  screenBtn.classList.toggle("absent", m.n < 2);
+  screenBtn.textContent = `🖥 ${m.i + 1}/${m.n}`;
+  screenBtn.title = m.label ? `${m.label}. Tap for the next screen` : "Show the PC's next screen";
+}
 
 // ---------- toolbar order card ----------
 // Long-press any toolbar button: a card lists the buttons in toolbar order (top of the list =
@@ -662,7 +674,7 @@ try { applyOrder(withNewButtons(JSON.parse(localStorage.getItem(ORDER_KEY) || "[
 // since long-pressing a toolbar button is the way back to the card.
 let hiddenIds = new Set();
 try { hiddenIds = new Set(JSON.parse(localStorage.getItem(HIDDEN_KEY) || "[]")); } catch { /* ignore */ }
-const visibleCount = () => items().filter((el) => !hiddenIds.has(el.dataset.id)).length;
+const visibleCount = () => items().filter((el) => !hiddenIds.has(el.dataset.id) && !el.classList.contains("absent")).length;
 function applyHidden() {
   if (!visibleCount()) hiddenIds.clear();
   for (const el of items()) el.hidden = hiddenIds.has(el.dataset.id);
@@ -672,6 +684,7 @@ applyHidden();
 
 // Names in the card for buttons whose label is only a symbol or changes.
 const NAMES = { mode: "🖱 Trackpad / Touch", speed: "🎚 Speed", zoom: "🔍 Zoom", kbd: "⌨ Keyboard", clip: "📋 Clipboard", files: "📁 Send files",
+  screen: "🖥 Next screen (if the PC has two or more)",
   backspace: "⌫ Backspace", left: "← Left arrow", up: "↑ Up arrow", down: "↓ Down arrow",
   right: "→ Right arrow", "alt,f4": "Close window", logout: "Log out" };
 const itemName = (el) => NAMES[el.dataset.id] || el.textContent.trim();

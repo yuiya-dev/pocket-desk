@@ -107,7 +107,7 @@ body.mouse #scrollstrip { display: none; }
 /* toolbar order card (long-press a toolbar button) */
 #bar { position: relative; }
 #bar > * { -webkit-touch-callout: none; }
-#bar > [hidden] { display: none !important; }
+#bar > [hidden], #bar > .absent { display: none !important; }
 #order-card { position: absolute; left: 50%; transform: translateX(-50%); z-index: 5;
   width: min(calc(380px / var(--k)), calc(100% - 24px / var(--k)));
   display: flex; flex-direction: column; gap: calc(10px / var(--k));

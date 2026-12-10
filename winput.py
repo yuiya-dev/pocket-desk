@@ -226,10 +226,6 @@ WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 DWMWA_CLOAKED = 14
 SW_RESTORE = 9
-SW_MAXIMIZE = 3
-SWP_NOZORDER = 0x0004
-SWP_NOACTIVATE = 0x0010
-MONITOR_DEFAULTTOPRIMARY = 1
 MONITOR_DEFAULTTONEAREST = 2
 MOUSEEVENTF_MOVE = 0x0001
 VK_MENU = 0x12
@@ -245,27 +241,58 @@ user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 user32.IsWindowVisible.argtypes = (wintypes.HWND,)
 user32.IsIconic.argtypes = (wintypes.HWND,)
-user32.IsZoomed.argtypes = (wintypes.HWND,)
 user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
 user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
 user32.BringWindowToTop.argtypes = (wintypes.HWND,)
 user32.GetForegroundWindow.restype = wintypes.HWND
-user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
-user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                                ctypes.c_int, ctypes.c_int, wintypes.UINT)
 user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
 user32.MonitorFromWindow.restype = wintypes.HMONITOR
-user32.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
-user32.MonitorFromPoint.restype = wintypes.HMONITOR
 dwmapi.DwmGetWindowAttribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
 
 
-class MONITORINFO(ctypes.Structure):
+class MONITORINFOEXW(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
-                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32)]
 
 
-user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MONITORINFO))
+MONITORINFOF_PRIMARY = 1
+MONITORENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                                     ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MONITORINFOEXW))
+user32.EnumDisplayMonitors.argtypes = (wintypes.HDC, ctypes.POINTER(wintypes.RECT),
+                                       MONITORENUMPROC, wintypes.LPARAM)
+
+
+def _monitor(hmon):
+    info = MONITORINFOEXW(cbSize=ctypes.sizeof(MONITORINFOEXW))
+    if not hmon or not user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+        return None
+    r = info.rcMonitor
+    return {"left": r.left, "top": r.top, "width": r.right - r.left, "height": r.bottom - r.top,
+            "primary": bool(info.dwFlags & MONITORINFOF_PRIMARY), "device": info.szDevice}
+
+
+def monitors():
+    """The PC's screens, left to right (then top to bottom), in real pixels: {left, top,
+    width, height, primary, device}. Cheap enough to ask every frame, so a screen plugged
+    in, unplugged or set to another resolution shows up right away."""
+    found = []
+
+    def visit(hmon, _hdc, _rect, _):
+        m = _monitor(hmon)
+        if m and m["width"] > 0 and m["height"] > 0:
+            found.append(m)
+        return True
+
+    user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(visit), 0)
+    return sorted(found, key=lambda m: (m["left"], m["top"]))
+
+
+def window_screen(hwnd):
+    """The device name of the screen a window is (mostly) on."""
+    m = _monitor(user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
+    return m["device"] if m else None
 
 
 def window_title(hwnd):
@@ -309,33 +336,10 @@ def foreground_window():
     return user32.GetForegroundWindow()
 
 
-def _move_to_main_monitor(hwnd):
-    """Pocket Desk only shows the main monitor, so bring a window from another screen over."""
-    main = user32.MonitorFromPoint(wintypes.POINT(0, 0), MONITOR_DEFAULTTOPRIMARY)
-    if user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == main:
-        return False
-    was_max = user32.IsZoomed(hwnd)
-    if was_max:
-        user32.ShowWindow(hwnd, SW_RESTORE)
-    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
-    user32.GetMonitorInfoW(main, ctypes.byref(info))
-    work = info.rcWork
-    r = wintypes.RECT()
-    user32.GetWindowRect(hwnd, ctypes.byref(r))
-    ww, wh = work.right - work.left, work.bottom - work.top
-    w, h = min(r.right - r.left, ww), min(r.bottom - r.top, wh)
-    user32.SetWindowPos(hwnd, None, work.left + (ww - w) // 2, work.top + (wh - h) // 2, w, h,
-                        SWP_NOZORDER | SWP_NOACTIVATE)
-    if was_max:
-        user32.ShowWindow(hwnd, SW_MAXIMIZE)
-    return True
-
-
 def activate_window(hwnd):
-    """Bring a window to the front on the main monitor, restoring it if minimized."""
+    """Bring a window to the front (where it is), restoring it if minimized."""
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
-    moved = _move_to_main_monitor(hwnd)
     # Windows only lets the program that sent the latest input switch windows; a zero-size
     # mouse move makes that us without touching anything on screen.
     _send(_mouse(MOUSEEVENTF_MOVE))
@@ -344,7 +348,7 @@ def activate_window(hwnd):
         _send(_key(VK_MENU), _key(VK_MENU, flags=KEYEVENTF_KEYUP))
         ok = user32.SetForegroundWindow(hwnd)
     user32.BringWindowToTop(hwnd)
-    return bool(ok), moved
+    return bool(ok)
 
 
 # --- clipboard: text, and files copied in File Explorer --------------------------
