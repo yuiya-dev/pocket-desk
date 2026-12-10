@@ -11,6 +11,7 @@ to your phone and turns your touches into mouse and keyboard input.
   can reorder and trim.
 - **Next app** steps through every open window (Alt+Tab only flips between the last two).
 - Works from a laptop's browser too: the mouse, scrolling and the keyboard go straight to the PC.
+- **Shared clipboard** (text): copy on the PC, paste on your phone or laptop, and the other way.
 - Add it to your Home Screen and it runs full-screen like an app.
 - Reachable only from your own Tailscale network, behind a password.
 
@@ -111,6 +112,7 @@ The first toolbar button switches between **🖱 Trackpad** (default, precise) a
   Minimized windows are restored; a window on another monitor is moved onto the main one,
   since that's the screen Pocket Desk shows.
 - **⌨**: the phone keyboard, typing on the PC.
+- **📋**: the clipboard card (see [Clipboard](#clipboard)).
 - Enter, ⌫, Esc, Tab, arrows, Copy, Paste, Undo, Win, Close (Alt+F4), Log out.
 
 **Customize it:** long-press any toolbar button to open **Toolbar order**. The list runs top to
@@ -141,7 +143,44 @@ browser; the PC being controlled is still Windows.
   **Next app**, **Win** and **Close** buttons for those.
 - **Chinese and other input-method languages:** click **⌨** and type in its box, where the
   input method can work.
-- The two computers' clipboards aren't shared: Ctrl+V pastes what was copied on the PC.
+- **Clipboard:** text copied on the PC is copied onto the laptop too, and Ctrl+V (⌘V) pastes
+  the laptop's text on the PC. See [Clipboard](#clipboard).
+
+## Clipboard
+
+Text copied on one side can be pasted on the other. Only text is shared, not pictures or files.
+
+**PC → your phone or laptop**
+
+- **Laptop:** copy on the PC as usual (Ctrl+C, right-click → Copy, the toolbar's Copy) and it's
+  on the laptop's clipboard a moment later, with a short "Copied to this computer too" note.
+- **Phone:** after you copy on the PC, a **Copied on the PC** pop-up appears above the toolbar.
+  Tap **Copy to phone**, then paste in any app on the phone.
+
+**Your phone or laptop → PC**
+
+- **Laptop:** press **Ctrl+V** (⌘V on a Mac). If you've been in another app since the PC last
+  copied, the laptop's text is put on the PC's clipboard and pasted; otherwise the PC pastes
+  its own clipboard (so pictures and formatted text copied on the PC still paste as they are).
+  Shift+Insert and Ctrl+Shift+V work the same way.
+- **Phone:** open **📋**, paste (long-press → Paste) or type in **Send to the PC**, and tap
+  **Paste on PC**. It lands wherever the PC's text cursor is. **Copy to PC** only puts it on
+  the PC's clipboard.
+
+The **📋** card also shows what's on the PC's clipboard right now, with a **Copy to this phone**
+(or computer) button.
+
+Good to know:
+
+- Text a program marks as private, which password managers do for passwords, isn't shared,
+  the same way Windows' own clipboard history and cloud sync skip it.
+- Clipboard text only goes to phones and laptops that are logged in and connected, and it
+  isn't written to the log.
+- Up to 500,000 characters at a time.
+- The PC's own right-click → Paste, and the toolbar's **Paste** button, paste the PC's
+  clipboard. To bring a laptop's text over, use Ctrl+V.
+- Checked in a Chromium-based browser (Chrome, Edge, Brave). In Safari or Firefox on a laptop,
+  text copied on the PC may come as the pop-up with a **Copy to computer** button instead.
 
 ## Settings
 
@@ -207,7 +246,7 @@ installed; remove them in **Settings → Apps** if you don't need them.
 ## Limits
 
 - Windows only; shows and controls the main monitor only.
-- No sound, clipboard sync or file transfer.
+- No sound or file transfer. The clipboard shares text only.
 - Keep the PC unlocked: the lock screen and UAC prompts can't be controlled.
 
 ## Development

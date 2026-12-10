@@ -1,6 +1,7 @@
 """Windows mouse and keyboard control through SendInput (ctypes, no extra packages)."""
 
 import ctypes
+import time
 from ctypes import wintypes
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -340,3 +341,128 @@ def activate_window(hwnd):
         ok = user32.SetForegroundWindow(hwnd)
     user32.BringWindowToTop(hwnd)
     return bool(ok), moved
+
+
+# --- clipboard (text only) --------------------------------------------------------
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+user32.OpenClipboard.argtypes = (wintypes.HWND,)
+user32.IsClipboardFormatAvailable.argtypes = (wintypes.UINT,)
+user32.GetClipboardData.argtypes = (wintypes.UINT,)
+user32.GetClipboardData.restype = wintypes.HANDLE
+user32.SetClipboardData.argtypes = (wintypes.UINT, wintypes.HANDLE)
+user32.SetClipboardData.restype = wintypes.HANDLE
+user32.RegisterClipboardFormatW.argtypes = (wintypes.LPCWSTR,)
+user32.RegisterClipboardFormatW.restype = wintypes.UINT
+user32.CreateWindowExW.argtypes = (wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID)
+user32.CreateWindowExW.restype = wintypes.HWND
+user32.DestroyWindow.argtypes = (wintypes.HWND,)
+kernel32.GlobalAlloc.argtypes = (wintypes.UINT, ctypes.c_size_t)
+kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+kernel32.GlobalLock.argtypes = (wintypes.HGLOBAL,)
+kernel32.GlobalLock.restype = wintypes.LPVOID
+kernel32.GlobalUnlock.argtypes = (wintypes.HGLOBAL,)
+kernel32.GlobalSize.argtypes = (wintypes.HGLOBAL,)
+kernel32.GlobalSize.restype = ctypes.c_size_t
+kernel32.GlobalFree.argtypes = (wintypes.HGLOBAL,)
+kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+# Formats a program adds to say "don't sync or remember this copy" (password managers do,
+# for passwords). Windows' own clipboard history and cloud sync respect them; so does this.
+NO_SYNC_FORMAT = "ExcludeClipboardContentFromMonitorProcessing"
+NO_SYNC_FLAGS = ("CanUploadToCloudClipboard", "CanIncludeInClipboardHistory")   # DWORD 0 = no
+
+
+def clipboard_seq():
+    """A number that changes every time anything is copied on this PC (cheap to ask)."""
+    return user32.GetClipboardSequenceNumber()
+
+
+def _open_clipboard(owner=None):
+    for _ in range(25):
+        if user32.OpenClipboard(owner):
+            return True
+        time.sleep(0.02)          # another program is using the clipboard right now
+    return False
+
+
+def _dword(fmt):
+    h = user32.GetClipboardData(fmt)
+    p = kernel32.GlobalLock(h) if h else None
+    if not p:
+        return None
+    try:
+        return ctypes.c_uint32.from_address(p).value if kernel32.GlobalSize(h) >= 4 else None
+    finally:
+        kernel32.GlobalUnlock(h)
+
+
+def _marked_private():
+    if user32.IsClipboardFormatAvailable(user32.RegisterClipboardFormatW(NO_SYNC_FORMAT)):
+        return True
+    for name in NO_SYNC_FLAGS:
+        fmt = user32.RegisterClipboardFormatW(name)
+        if user32.IsClipboardFormatAvailable(fmt) and _dword(fmt) == 0:
+            return True
+    return False
+
+
+def get_clipboard_text(max_chars):
+    """What's copied on this PC, as (kind, text): ("text", s); ("none", None) when it isn't
+    text (a picture, files); ("private", None) when the program that copied it marked it
+    private; ("big", None) over max_chars; ("busy", None) if another program held it."""
+    if not _open_clipboard():
+        return "busy", None
+    try:
+        if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return "none", None
+        if _marked_private():
+            return "private", None
+        h = user32.GetClipboardData(CF_UNICODETEXT)
+        p = kernel32.GlobalLock(h) if h else None
+        if not p:
+            return "none", None
+        try:
+            n = kernel32.GlobalSize(h) // 2
+            if n > max_chars + 1:
+                return "big", None
+            return "text", ctypes.wstring_at(p, n).split("\0", 1)[0]
+        finally:
+            kernel32.GlobalUnlock(h)
+    finally:
+        user32.CloseClipboard()
+
+
+def set_clipboard_text(text):
+    """Put text on this PC's clipboard (replacing what was there). Returns the new clipboard
+    sequence number, or None if another program held the clipboard too long."""
+    text = text.replace("\0", "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    data = text.encode("utf-16-le") + b"\0\0"
+    h = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not h:
+        return None
+    p = kernel32.GlobalLock(h)
+    ctypes.memmove(p, data, len(data))
+    kernel32.GlobalUnlock(h)
+    # Windows wants a window to own what's copied; a hidden one made just for this will do.
+    owner = user32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
+    try:
+        if not _open_clipboard(owner):
+            kernel32.GlobalFree(h)
+            return None
+        try:
+            user32.EmptyClipboard()
+            if not user32.SetClipboardData(CF_UNICODETEXT, h):
+                kernel32.GlobalFree(h)    # still ours: Windows didn't take it
+                return None
+        finally:
+            user32.CloseClipboard()
+        return clipboard_seq()
+    finally:
+        if owner:
+            user32.DestroyWindow(owner)

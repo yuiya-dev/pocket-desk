@@ -30,6 +30,7 @@
   <button data-act="zoom" title="Zoom (follows the pointer)">🔍 1x</button>
   <button data-act="nextwin" title="Bring the next open app to the front">Next app ⇥</button>
   <button data-act="kbd" title="Keyboard">⌨</button>
+  <button data-act="clip" title="Clipboard: share text with the PC" aria-label="Clipboard">📋</button>
   <button data-keys="enter">Enter</button>
   <button data-keys="backspace">⌫</button>
   <button data-keys="esc">Esc</button>
@@ -67,6 +68,32 @@
     <button type="button" data-speed="1">Reset</button>
     <button type="button" data-speed="done" class="primary">Done</button>
   </div>
+</div>
+<div id="clip-card" hidden>
+  <div class="clip-head">
+    <h2>📋 Clipboard</h2>
+    <button type="button" data-clip="done" class="primary">Done</button>
+  </div>
+  <section>
+    <h3>Copied on the PC</h3>
+    <div id="clip-pc" class="clip-preview empty">Checking the PC…</div>
+    <button type="button" data-clip="copy" class="primary" id="clip-copy">Copy to this phone</button>
+  </section>
+  <section>
+    <h3>Send to the PC</h3>
+    <textarea id="clip-out" rows="3" placeholder="Paste or type text here" autocapitalize="off"
+              autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Text to send to the PC"></textarea>
+    <div class="clip-row">
+      <button type="button" data-clip="paste" class="primary" disabled>Paste on PC</button>
+      <button type="button" data-clip="send" disabled>Copy to PC</button>
+    </div>
+  </section>
+  <p id="clip-tip"></p>
+</div>
+<div id="clip-toast" hidden role="status">
+  <div class="clip-toast-text" data-clip="open"><b>Copied on the PC</b><span id="clip-toast-preview"></span></div>
+  <button type="button" data-clip="copy" class="primary" id="clip-toast-copy">Copy to phone</button>
+  <button type="button" data-clip="dismiss" class="ghost" aria-label="Dismiss">✕</button>
 </div>
 <textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Type to PC"></textarea>
 <script src="/app.js"></script>

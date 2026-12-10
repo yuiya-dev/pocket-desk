@@ -51,6 +51,8 @@ LOCKOUT_SECONDS = 300
 PBKDF2_ITERATIONS = 600_000
 LOOPBACK = {"127.0.0.1", "::1"}
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+CLIP_MAX_CHARS = 500_000      # longest clipboard text shared with a phone or laptop
+MAX_MESSAGE = 2_097_152       # biggest message a phone or laptop may send (2 MB: a long paste)
 
 log = logging.getLogger("pocket-desk")
 
@@ -265,7 +267,10 @@ class Outbox:
         self.ready.set()
 
     def put_note(self, text):
-        self.notes.append(json.dumps({"t": "note", "s": text}))
+        self.put_message({"t": "note", "s": text})
+
+    def put_message(self, msg):
+        self.notes.append(json.dumps(msg))
         self.ready.set()
 
 
@@ -282,6 +287,11 @@ class PocketDesk:
         self._win_order = []          # Next app button: fixed cycling order
         self._win_used = 0.0
         self._held_mods = []          # Shift/Ctrl/Alt held down for a mouse press (Shift+drag)
+        self._clip_seq = None         # PC clipboard change number last shared (None = not looked yet)
+        self._clip_own = None         # ...and the one our own paste made (not news to anyone)
+        self._clip_task = None        # a clipboard read in progress
+        self._clip_pasting = 0        # pastes being put on the clipboard right now
+        self._tasks = set()           # background jobs, kept so they aren't garbage-collected
 
     # ---- who is asking ----
     @staticmethod
@@ -440,6 +450,7 @@ class PocketDesk:
                 log.exception("Screen capture failed")
                 frame = None
                 await asyncio.sleep(1)
+            self.check_clipboard()
             cursor = self.cursor_state()
             for box in list(self.clients.values()):
                 if frame:
@@ -450,6 +461,7 @@ class PocketDesk:
                 self.last_frame = frame
             await asyncio.sleep(max(0, interval - (time.perf_counter() - started)))
         self.broadcaster = None
+        self._clip_seq = None
         self._update_awake()
 
     def _update_awake(self):
@@ -476,7 +488,7 @@ class PocketDesk:
         if not self.logged_in(request) or not self.same_origin(request):
             raise web.HTTPForbidden()
         # No compression: the frames are JPEGs already (and it only costs CPU).
-        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024, compress=False)
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=MAX_MESSAGE, compress=False)
         await ws.prepare(request)
         log.info("Phone connected from %s", self.client_ip(request))
 
@@ -500,7 +512,12 @@ class PocketDesk:
                     break  # password changed or login expired mid-connection
                 try:
                     m = json.loads(msg.data)
-                    self.handle_input(m, box)
+                    if m.get("t") == "paste":
+                        await self.paste(m, box)
+                    elif m.get("t") == "clipget":
+                        self._spawn(self.share_clipboard([box], asked=True))
+                    else:
+                        self.handle_input(m, box)
                     if "q" in m:
                         box.seq = int(m["q"])
                 except Exception:
@@ -534,6 +551,65 @@ class PocketDesk:
         log.info("Switched to window %s (%s)%s", pos, "ok" if ok else "blocked",
                  ", moved to main screen" if moved else "")
         return f"{pos}  {title}" if ok else f"Couldn't switch to {title}"
+
+    # ---- clipboard (text only) ----
+    # Text copied on the PC goes to every connected phone and laptop, which offer it (or, on a
+    # laptop, copy it right away); text from a phone or laptop is put on the PC's clipboard and
+    # pasted. The text itself is never logged.
+    def check_clipboard(self):
+        """Called every frame: share anything newly copied on the PC."""
+        seq = winput.clipboard_seq()
+        if self._clip_seq is None:            # first look: what was copied before isn't news
+            self._clip_seq = seq
+        elif (seq != self._clip_seq and not self._clip_pasting
+              and not (self._clip_task and not self._clip_task.done())):
+            if seq == self._clip_own:         # our own paste: the device it came from has it
+                self._clip_seq = seq
+            else:
+                self._clip_task = self._spawn(self.share_clipboard(None, seq=seq))
+
+    def _spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def share_clipboard(self, boxes, seq=None, asked=False):
+        kind, text = await asyncio.to_thread(winput.get_clipboard_text, CLIP_MAX_CHARS)
+        if kind == "busy" and not asked:
+            return                            # another app has it open: try again next frame
+        if seq is not None:
+            self._clip_seq = seq
+        msg = {"t": "clip", "kind": kind}
+        if text is not None:
+            msg["s"] = text
+        if asked:
+            msg["ask"] = True                 # an answer to opening the clipboard card
+        for box in (boxes if boxes is not None else list(self.clients.values())):
+            box.put_message(msg)
+
+    async def paste(self, m, box):
+        """Text from a phone or laptop: onto the PC's clipboard, then pasted with `keys`
+        (normally Ctrl+V; none = only copy it)."""
+        text = m.get("s")
+        if not isinstance(text, str) or len(text) > CLIP_MAX_CHARS:
+            box.put_note("That's too much text to send at once")
+            return
+        keys = m.get("keys") if isinstance(m.get("keys"), list) else []
+        # While it's being set, the change is ours: not something to send back as "copied".
+        self._clip_pasting += 1
+        try:
+            seq = await asyncio.to_thread(winput.set_clipboard_text, text)
+            if seq is not None:
+                self._clip_own = seq
+        finally:
+            self._clip_pasting -= 1
+        if seq is None:
+            box.put_note("The PC's clipboard is busy (another app is using it). Try again.")
+            return
+        if keys:
+            await asyncio.sleep(0.03)         # let clipboard watchers (Win+V history) finish
+            winput.combo([str(k).lower() for k in keys][:5])
 
     def release_mods(self):
         winput.hold(self._held_mods, False)

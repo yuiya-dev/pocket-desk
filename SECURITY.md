@@ -16,6 +16,9 @@ found, how to reproduce it, and what an attacker could do with it.
 - Access needs the password set on the PC (stored as a PBKDF2-SHA256 hash). Logins are
   HMAC-signed cookies; 5 wrong passwords from one address lock it out for 5 minutes.
 - The password can only be set or changed from a browser on the PC itself.
+- A logged-in phone or laptop sees the screen, controls the PC, and shares its clipboard: text
+  copied on the PC is sent to connected devices (never logged). Text the copying app marks
+  private, as password managers do, isn't sent.
 
 Issues in those areas, or anything that lets someone control the PC without the password,
 are the most important to report.

@@ -6,6 +6,7 @@
 // Both: two-finger drag = scroll, pinch = zoom, 🔍 cycles zoom and follows the pointer.
 // From a laptop or desktop browser, a mouse or touchpad points straight at the picture and
 // the keyboard types on the PC (see "mouse and touchpad" and "a laptop's own keyboard").
+// Text copied on either side can be pasted on the other (see "clipboard").
 "use strict";
 
 const stage = document.getElementById("stage");
@@ -46,6 +47,7 @@ function connect() {
            cw: document.documentElement.clientWidth, vw: vv ? r(vv.width) : 0,
            vh: vv ? r(vv.height) : 0, vs: vv ? r(vv.scale) : 0, dpr: devicePixelRatio, k: r(pageK) });
     if (/onnecting/.test(statusEl.textContent)) setStatus("Live", 1200);
+    if (!clipCard.hidden) send({ t: "clipget" });   // the card opened while offline
   };
   ws.onmessage = async (e) => {
     if (typeof e.data === "string") {
@@ -85,6 +87,7 @@ let mouseOver = false;          // a laptop's own pointer is on the picture: no 
 
 function onText(m) {
   if (m.t === "note") { setStatus(m.s, 1800); return; }
+  if (m.t === "clip") { onClip(m); return; }
   if (m.t !== "cursor") return;
   cur.w = m.w || cur.w; cur.h = m.h || cur.h;
   if (m.q !== undefined && m.q < seq) return;
@@ -216,6 +219,7 @@ function pinToVisible() {
     document.body.style.setProperty("--k", String(k));
   }
   if (canvas.width) { clampView(); apply(); }
+  placeFloating();
 }
 window.addEventListener("resize", pinToVisible);
 if (vv) { vv.addEventListener("resize", pinToVisible); vv.addEventListener("scroll", pinToVisible); }
@@ -617,6 +621,7 @@ document.getElementById("bar").addEventListener("click", (e) => {
   else if (btn.dataset.act === "speed") toggleSpeedPanel();
   else if (btn.dataset.act === "nextwin") send({ t: "window", dir: 1 });
   else if (btn.dataset.act === "kbd") toggleKeyboard();
+  else if (btn.dataset.act === "clip") toggleClipCard();
 });
 
 // ---------- toolbar order card ----------
@@ -641,7 +646,16 @@ function applyOrder(order) {
   for (const el of byId.values()) bar.appendChild(el);     // buttons added in later versions
 }
 function saveOrder() { localStorage.setItem(ORDER_KEY, JSON.stringify(items().map((el) => el.dataset.id))); }
-try { applyOrder(JSON.parse(localStorage.getItem(ORDER_KEY) || "[]")); } catch { /* ignore */ }
+// A button added in a later version goes in after the button it follows by default, so it
+// shows up where it belongs instead of at the far end of a saved order.
+function withNewButtons(saved) {
+  const order = saved.filter((id) => DEFAULT_ORDER.includes(id));
+  DEFAULT_ORDER.forEach((id, i) => {
+    if (!order.includes(id)) order.splice(i ? order.indexOf(DEFAULT_ORDER[i - 1]) + 1 : 0, 0, id);
+  });
+  return order;
+}
+try { applyOrder(withNewButtons(JSON.parse(localStorage.getItem(ORDER_KEY) || "[]"))); } catch { /* ignore */ }
 
 // Hidden buttons leave the toolbar but stay in the card. At least one always stays visible,
 // since long-pressing a toolbar button is the way back to the card.
@@ -656,7 +670,7 @@ function saveHidden() { localStorage.setItem(HIDDEN_KEY, JSON.stringify([...hidd
 applyHidden();
 
 // Names in the card for buttons whose label is only a symbol or changes.
-const NAMES = { mode: "🖱 Trackpad / Touch", speed: "🎚 Speed", zoom: "🔍 Zoom", kbd: "⌨ Keyboard",
+const NAMES = { mode: "🖱 Trackpad / Touch", speed: "🎚 Speed", zoom: "🔍 Zoom", kbd: "⌨ Keyboard", clip: "📋 Clipboard",
   backspace: "⌫ Backspace", left: "← Left arrow", up: "↑ Up arrow", down: "↓ Down arrow",
   right: "→ Right arrow", "alt,f4": "Close window", logout: "Log out" };
 const itemName = (el) => NAMES[el.dataset.id] || el.textContent.trim();
@@ -707,6 +721,7 @@ function showInBar(id) {
 function toggleOrderCard(open = orderCard.hidden, focusId) {
   if (open) {
     if (!speedPanel.hidden) toggleSpeedPanel(false);
+    toggleClipCard(false);
     orderCard.style.bottom = `${bar.offsetHeight + 10 / pageK}px`;
     orderCard.style.maxHeight = `${stage.clientHeight - 20 / pageK}px`;
     orderCard.hidden = false;
@@ -806,6 +821,7 @@ function setSpeed(v) {
 }
 function toggleSpeedPanel(open = speedPanel.hidden) {
   if (open && !orderCard.hidden) toggleOrderCard(false);
+  if (open) toggleClipCard(false);
   if (open) speedPanel.style.bottom = `${document.getElementById("bar").offsetHeight + 10 / pageK}px`;
   speedPanel.hidden = !open;
   speedBtn.classList.toggle("on", open);
@@ -863,12 +879,281 @@ kbd.addEventListener("keydown", (e) => {
   if (e.isComposing || composing) return;
   const k = pcKey(e);
   if (!k || k.text) return;
+  if (isPasteKey(k.keys)) { startPaste(k.keys); return; }   // see "clipboard"
   const last = k.keys[k.keys.length - 1];
   const shortcut = k.keys.some((n) => n === "ctrl" || n === "alt" || n === "win");
   if (!shortcut && (last === "enter" || last === "backspace" || last === "space")) return;
   e.preventDefault();
   send({ t: "key", keys: k.keys });
 });
+
+// ---------- clipboard: text copied on one side, pasted on the other ----------
+// The page is plain http (inside Tailscale), where browsers only let a page touch the
+// clipboard while you click, tap or press a key. So:
+// - Copied on the PC -> the PC sends the text here. A laptop copies it straight away (the key
+//   or click that copied is still fresh); a phone shows "Copied on the PC [Copy to phone]",
+//   one tap.
+// - Copied here -> a laptop's Ctrl+V / ⌘V hands this computer's text to the page, which puts
+//   it on the PC's clipboard and pastes it. On a phone, paste into the 📋 card's box.
+// Only text is shared. The PC skips anything the copying app marked private (passwords).
+const CLIP_MAX = 500000, MAX_MESSAGE = 2000000;
+const clip = { pc: null, kind: null, at: 0, sent: null };  // PC clipboard as last heard, when
+                                                // it changed, and the last text sent from here
+let backAt = performance.now();                 // when this page last came back from another app
+window.addEventListener("focus", (e) => { if (e.target === window) backAt = performance.now(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) backAt = performance.now(); });
+
+const clipCard = document.getElementById("clip-card");
+const clipPcEl = document.getElementById("clip-pc");
+const clipCopyBtn = document.getElementById("clip-copy");
+const clipOut = document.getElementById("clip-out");
+const clipTip = document.getElementById("clip-tip");
+const clipToast = document.getElementById("clip-toast");
+const clipBtn = document.querySelector('[data-act="clip"]');
+const CLIP_EMPTY = {
+  none: "No text: the PC's clipboard is empty, or holds a picture or files (those stay on the PC).",
+  private: "Marked private on the PC (like a copied password), so it isn't shared.",
+  big: "Too long to share (over 500,000 characters).",
+  busy: "The PC's clipboard is busy right now. Close this and open it again.",
+};
+
+const norm = (t) => t.replace(/\r\n?/g, "\n");
+// What to call this device in buttons ("Copy to phone").
+function hereWord() {
+  if (document.body.classList.contains("mouse") || matchMedia("(pointer: fine)").matches) return "computer";
+  return Math.min(screen.width, screen.height) < 500 ? "phone" : "tablet";
+}
+
+// Put text on this device's clipboard. Works inside a click, tap or key press (and, in
+// Chromium browsers, for a few seconds after one). Returns whether it worked.
+function copyHere(text) {
+  const prev = document.activeElement;
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.readOnly = true; ta.setAttribute("aria-hidden", "true");
+  ta.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;" +
+    "user-select:text;-webkit-user-select:text;font-size:16px";
+  document.body.appendChild(ta);
+  let viaEvent = false;
+  const onCopy = (e) => { e.clipboardData.setData("text/plain", text); e.preventDefault(); viaEvent = true; };
+  document.addEventListener("copy", onCopy, true);
+  let ok = false;
+  try {
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(0, text.length);
+    ok = document.execCommand("copy");
+  } catch { ok = false; }
+  document.removeEventListener("copy", onCopy, true);
+  ta.remove();
+  if (prev && prev !== document.body && prev.focus) prev.focus({ preventScroll: true });
+  return viaEvent || ok;
+}
+function canCopyNow() {
+  if (document.hidden || !document.hasFocus()) return false;
+  const ua = navigator.userActivation;
+  return ua ? ua.isActive : true;
+}
+
+function onClip(m) {
+  clip.kind = m.kind;
+  clip.pc = m.kind === "text" ? norm(m.s || "") : null;
+  if (m.ask) { renderClip(); return; }           // the answer to opening the card: not news
+  if (clip.pc && clip.pc === clip.sent) { renderClip(); return; }   // what we just sent over
+  clip.at = performance.now();
+  renderClip();
+  if (!clip.pc) {
+    hideToast();
+    if (m.kind === "private") setStatus("📋 Copied on the PC, but marked private (like a password), so it stays there", 3500);
+    else if (m.kind === "big") setStatus("📋 Copied on the PC, but it's too long to share", 3000);
+    return;
+  }
+  if (hereWord() === "computer" && canCopyNow() && copyHere(clip.pc)) {
+    hideToast();
+    setStatus("📋 Copied to this computer too", 1500);
+  } else if (clipCard.hidden) {
+    showToast();
+  }
+}
+
+// ---- "Copied on the PC" pop-up ----
+let toastTimer = 0;
+function showToast() {
+  const first = clip.pc.split("\n").map((l) => l.trim()).find(Boolean) || "(spaces)";
+  document.getElementById("clip-toast-preview").textContent =
+    `“${first.length > 80 ? first.slice(0, 80) + "…" : first}”`;
+  const btn = document.getElementById("clip-toast-copy");
+  btn.textContent = `Copy to ${hereWord()}`; btn.classList.remove("done");
+  clipToast.hidden = false;
+  placeFloating();
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(hideToast, 12000);
+}
+function hideToast() { clearTimeout(toastTimer); clipToast.hidden = true; }
+
+// ---- 📋 card ----
+function preview(t) {
+  return t.length > 3000 ? `${t.slice(0, 3000)}\n…(${t.length.toLocaleString()} characters in all)` : t;
+}
+function renderClip() {
+  if (clipCard.hidden) return;
+  const word = hereWord();
+  const has = typeof clip.pc === "string" && clip.pc.length > 0;
+  clipPcEl.textContent = has ? preview(clip.pc)
+    : clip.kind === "text" ? "The PC's clipboard is empty."
+    : CLIP_EMPTY[clip.kind] || "Checking the PC…";
+  clipPcEl.classList.toggle("empty", !has);
+  if (!clipCopyBtn.classList.contains("done")) clipCopyBtn.textContent = `Copy to this ${word}`;
+  clipCopyBtn.disabled = !has;
+  const typed = clipOut.value.length > 0;
+  for (const b of clipCard.querySelectorAll('[data-clip="paste"], [data-clip="send"]')) b.disabled = !typed;
+  clipTip.textContent = word === "computer"
+    ? `Shortcuts work too: ${isMac ? "⌘V" : "Ctrl+V"} pastes this computer's text on the PC, and text you copy on the PC is copied here by itself.`
+    : `Text you copy on the PC also pops up at the bottom, with a Copy to ${word} button.`;
+}
+function placeFloating() {
+  const bottom = `${document.getElementById("bar").offsetHeight + 10 / pageK}px`;
+  const card = document.getElementById("clip-card"), toast = document.getElementById("clip-toast");
+  if (card && !card.hidden) {
+    card.style.bottom = bottom;
+    card.style.maxHeight = `${document.getElementById("stage").clientHeight - 20 / pageK}px`;
+  }
+  if (toast && !toast.hidden) toast.style.bottom = bottom;
+}
+function toggleClipCard(open = clipCard.hidden) {
+  if (open) {
+    if (!speedPanel.hidden) toggleSpeedPanel(false);
+    if (!orderCard.hidden) toggleOrderCard(false);
+    hideToast();
+    clipCard.hidden = false;
+    placeFloating();
+    if (!clip.pc) clip.kind = null;              // "Checking the PC…" until it answers
+    renderClip();
+    send({ t: "clipget" });
+    if (hereWord() === "computer") clipOut.focus({ preventScroll: true });
+  } else {
+    if (clipCard.contains(document.activeElement)) document.activeElement.blur();
+    clipCard.hidden = true;
+  }
+  clipBtn.classList.toggle("on", !clipCard.hidden);
+}
+
+function flashDone(btn, text) {
+  const label = btn.textContent;
+  btn.textContent = text; btn.classList.add("done");
+  setTimeout(() => { btn.classList.remove("done"); btn.textContent = label; renderClip(); }, 1200);
+}
+function copyFromPc(btn) {
+  if (!clip.pc) return;
+  if (copyHere(clip.pc)) {
+    flashDone(btn, "✓ Copied");
+    if (clipToast.contains(btn)) { clearTimeout(toastTimer); toastTimer = setTimeout(hideToast, 900); }
+    return;
+  }
+  // Not allowed by this browser: show the text so it can be copied by hand.
+  toggleClipCard(true);
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  const r = document.createRange(); r.selectNodeContents(clipPcEl);
+  const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+  setStatus("Couldn't copy by itself here: select the text and copy it", 3500);
+}
+
+// Text from this device onto the PC's clipboard, then pressed `keys` (Ctrl+V) to paste it.
+function sendPaste(text, keys, note) {
+  if (!ws || ws.readyState !== 1) { setStatus("Not connected to the PC", 2000); return false; }
+  const msg = JSON.stringify({ t: "paste", s: text, keys });
+  if (text.length > CLIP_MAX || new TextEncoder().encode(msg).length > MAX_MESSAGE) {
+    setStatus("📋 That's too much text to send at once", 3000);
+    return false;
+  }
+  ws.send(msg);
+  clip.pc = clip.sent = text; clip.kind = "text"; clip.at = performance.now();
+  if (note) setStatus(note, 1600);
+  renderClip();
+  return true;
+}
+
+function onClipButton(e) {
+  const b = e.target.closest("[data-clip]");
+  if (!b || b.disabled) return;
+  const act = b.dataset.clip;
+  if (act === "copy") copyFromPc(b);
+  else if (act === "paste" || act === "send") {
+    const text = norm(clipOut.value);
+    if (!text) return;
+    const pasting = act === "paste";
+    if (sendPaste(text, pasting ? ["ctrl", "v"] : [],
+        pasting ? "📋 Pasted on the PC" : "📋 Copied to the PC: paste it there with Ctrl+V or the Paste button")) {
+      clipOut.value = "";
+      toggleClipCard(false);
+    }
+  }
+  else if (act === "done") toggleClipCard(false);
+  else if (act === "dismiss") hideToast();
+  else if (act === "open") toggleClipCard(true);
+}
+clipCard.addEventListener("click", onClipButton);
+clipToast.addEventListener("click", onClipButton);
+clipOut.addEventListener("input", renderClip);
+clipOut.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { e.preventDefault(); toggleClipCard(false); }
+  else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {   // Ctrl+Enter = Paste on PC
+    e.preventDefault();
+    clipCard.querySelector('[data-clip="paste"]').click();
+  }
+});
+// Tapping the screen picture closes the card (without clicking on the PC).
+stage.addEventListener("pointerdown", (e) => {
+  if (clipCard.hidden) return;
+  e.stopImmediatePropagation(); e.preventDefault();
+  toggleClipCard(false);
+}, true);
+
+// ---- paste shortcuts (Ctrl+V, ⌘V, Shift+Insert, Ctrl+Shift+V) ----
+// The browser shares this computer's clipboard only in a paste event, so the shortcut is let
+// through and the paste event decides: if you've been in another app since the PC last copied,
+// this computer's text is what you mean, so it goes onto the PC's clipboard first. Otherwise
+// (the text came from the PC, or the PC copied a picture), the PC pastes its own clipboard,
+// formatting and all.
+const PASTE_KEYS = new Set(["ctrl+v", "ctrl+shift+v", "shift+insert"]);
+let pasteWait = null;
+// Every browser sends the paste to a focused text box, so for a paste shortcut an invisible
+// one is focused just for that key press (the way web spreadsheets catch pastes).
+const pasteCatcher = document.createElement("textarea");
+pasteCatcher.setAttribute("aria-hidden", "true");
+pasteCatcher.tabIndex = -1;
+pasteCatcher.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;" +
+  "font-size:16px;user-select:text;-webkit-user-select:text";
+document.body.appendChild(pasteCatcher);
+function endCatch() {
+  if (document.activeElement === pasteCatcher) pasteCatcher.blur();
+  pasteCatcher.value = "";
+}
+function isPasteKey(keys) { return PASTE_KEYS.has(keys.join("+")); }
+function startPaste(keys) {
+  if (pasteWait) clearTimeout(pasteWait.timer);
+  const a = document.activeElement;
+  if (!a || !a.matches("textarea, input")) pasteCatcher.focus({ preventScroll: true });
+  // No paste event at all (the browser kept the shortcut): the PC pastes its own clipboard.
+  pasteWait = { keys, timer: setTimeout(() => {
+    const w = pasteWait; pasteWait = null;
+    endCatch();
+    if (w) send({ t: "key", keys: w.keys });
+  }, 300) };
+}
+document.addEventListener("paste", (e) => {
+  if (e.target === clipOut) return;               // the card's box: an ordinary paste
+  const text = norm((e.clipboardData && e.clipboardData.getData("text/plain")) || "");
+  const w = pasteWait;
+  if (w) {
+    clearTimeout(w.timer); pasteWait = null;
+    e.preventDefault();
+    endCatch();
+    if (text && text !== clip.pc && backAt > clip.at) sendPaste(text, w.keys, `📋 Pasted from this ${hereWord()}`);
+    else send({ t: "key", keys: w.keys });
+  } else if (e.target === kbd) {                  // the phone's own Paste in the ⌨ box
+    e.preventDefault();
+    if (text) sendPaste(text, ["ctrl", "v"], "📋 Pasted on the PC");
+  }
+}, true);
 
 // ---------- a laptop's own keyboard -> PC keys ----------
 // With no text box focused, every key goes to the PC as it's pressed: characters are typed
@@ -913,9 +1198,17 @@ function pcKey(e) {
 }
 
 document.addEventListener("keydown", (e) => {
-  // The ⌨ box and the speed slider handle their own keys.
-  if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
+  // The ⌨ box, the clipboard card's box and the speed slider handle their own keys.
+  if (e.target !== pasteCatcher && e.target.closest &&
+      e.target.closest("input, textarea, select, [contenteditable]")) return;
+  // While the 📋 card is open, keys are for the card (Ctrl+C copies text selected in it).
+  if (!clipCard.hidden) {
+    if (e.key === "Escape") { toggleClipCard(false); e.preventDefault(); }
+    return;
+  }
   const k = pcKey(e);
+  // A paste shortcut is left to the browser, which hands this computer's clipboard to the page.
+  if (k && k.keys && isPasteKey(k.keys)) { startPaste(k.keys); return; }
   if (k && k.text) send({ t: "text", s: k.text });
   else if (k) send({ t: "key", keys: k.keys });
   e.preventDefault();
