@@ -196,6 +196,18 @@ body.mouse #scrollstrip { display: none; }
 #clip-card .clip-files em { flex: none; font-style: normal; color: #9aa4b2; }
 #clip-card .clip-files .sum { color: #9aa4b2; font-size: calc(12.5px / var(--k)); }
 #file-toast .clip-toast-text { cursor: default; min-width: min(calc(220px / var(--k)), 50vw); }
+/* a picture copied on the PC: a small preview in the pop-up, the picture itself in the card
+   (where a phone's touch-and-hold menu can copy it or save it to Photos) */
+#clip-toast-pic { flex: none; width: calc(48px / var(--k)); height: calc(48px / var(--k)); object-fit: cover;
+  border-radius: calc(7px / var(--k)); background: #111418; cursor: pointer;
+  -webkit-touch-callout: none; /* (only a small preview: copy the one in the card) */ }
+#clip-toast-pic[hidden] { display: none; }
+#clip-card .clip-preview.pic { max-height: none; padding: calc(6px / var(--k)); display: grid;
+  gap: calc(6px / var(--k)); justify-items: center; white-space: normal; }
+#clip-card .clip-pic { display: block; max-width: 100%; max-height: min(calc(260px / var(--k)), 38vh);
+  border-radius: calc(6px / var(--k)); background: repeating-conic-gradient(#2c323a 0 25%, #1a1f25 0 50%) 0 0 / 16px 16px;
+  -webkit-touch-callout: default; user-select: auto; -webkit-user-select: auto; }
+#clip-card .clip-pic-info { color: #9aa4b2; font-size: calc(12.5px / var(--k)); }
 /* these lines say what happened, so they wrap rather than get cut off */
 #file-toast .clip-toast-text span, #clip-toast.files .clip-toast-text span {
   max-width: calc(300px / var(--k)); white-space: normal; overflow-wrap: anywhere; }

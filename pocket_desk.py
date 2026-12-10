@@ -335,10 +335,23 @@ class ZipPipe:
                 pass
 
 
-def attachment(name):
+def attachment(name, how="attachment"):
     """Content-Disposition for a download called `name` (any language)."""
     plain = "".join(c if 32 <= ord(c) < 127 and c not in '"\\;%' else "_" for c in name)
-    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
+    return f"{how}; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def thumbnail(im):
+    """A small JPEG preview of a picture (for the "Copied on the PC" pop-up)."""
+    small = im.copy()
+    small.thumbnail((240, 240))
+    if small.mode != "RGB":
+        rgba = small.convert("RGBA")
+        small = Image.new("RGB", rgba.size, "white")     # see-through parts become white
+        small.paste(rgba, mask=rgba.getchannel("A"))
+    out = io.BytesIO()
+    small.save(out, "JPEG", quality=75)
+    return out.getvalue()
 
 
 def download_type(name):
@@ -592,6 +605,7 @@ class PocketDesk:
         self._clip_task = None        # a clipboard read in progress
         self._clip_pasting = 0        # pastes being put on the clipboard right now
         self._offer = None            # files copied on the PC that phones and laptops may download
+        self._picture = None          # ...and the latest picture copied on it
         self._batches = {}            # files being sent from a phone or laptop, by batch id
         self._screens_msg = None      # the PC's screens as phones and laptops were last told
         self._tasks = set()           # background jobs, kept so they aren't garbage-collected
@@ -922,13 +936,25 @@ class PocketDesk:
         task.add_done_callback(self._tasks.discard)
         return task
 
-    @staticmethod
-    def _read_clipboard():
+    def _read_clipboard(self):
+        """(kind, value, clipboard change number), on a worker thread."""
         seq = winput.clipboard_seq()
         kind, value = winput.get_clipboard(CLIP_MAX_CHARS)
         if kind == "files":
             paths, info = describe_files(value)
             return ("files", (paths, info), seq) if paths else ("none", None, seq)
+        if kind == "picture":
+            pic = self._picture
+            if pic and pic["seq"] == seq:
+                return "picture", pic, seq    # the same copy, asked about again
+            got = winput.get_clipboard_picture()
+            if winput.clipboard_seq() != seq:
+                return "busy", None, seq      # copied over while reading: look again
+            if not got:
+                return "none", None, seq
+            png, im = got
+            return "picture", {"png": png, "thumb": thumbnail(im), "w": im.width,
+                               "h": im.height}, seq
         return kind, value, seq
 
     async def share_clipboard(self, boxes, seq=None, asked=False):
@@ -948,6 +974,15 @@ class PocketDesk:
                                        "name": info["name"]}
             offer["seq"], offer["seen"] = now, time.time()
             msg.update(info, id=offer["id"])
+        elif kind == "picture":
+            pic = value
+            if pic is not self._picture:
+                pic.update(id=secrets.token_urlsafe(18),
+                           name=time.strftime("Picture %Y-%m-%d %H%M%S.png"))
+                self._picture = pic
+            pic["seq"], pic["seen"] = now, time.time()
+            msg.update(id=pic["id"], name=pic["name"], w=pic["w"], h=pic["h"],
+                       size=len(pic["png"]))
         if asked:
             msg["ask"] = True                 # an answer to opening the clipboard card
         for box in (boxes if boxes is not None else list(self.clients.values())):
@@ -982,21 +1017,40 @@ class PocketDesk:
         return seq
 
     # ---- files ----
-    def _offer_open(self, offer_id):
-        """The files copied on the PC, if offer_id is theirs and they may still be downloaded:
-        while they're still copied, and for a while after something else is."""
-        o = self._offer
+    @staticmethod
+    def _offer_open(o, offer_id):
+        """Files or a picture copied on the PC, if offer_id is theirs and they may still be
+        downloaded: while they're still copied, and for a while after something else is."""
         if not o or not hmac.compare_digest(o["id"], offer_id):
             return None
         if winput.clipboard_seq() == o["seq"] or time.time() - o["seen"] < OFFER_GRACE:
             return o
         return None
 
+    async def picture(self, request):
+        """A picture copied on the PC, as a PNG (?thumb=1: a small JPEG preview of it)."""
+        if not self.logged_in(request):
+            raise web.HTTPForbidden(text="Log in to Pocket Desk first.")
+        pic = self._offer_open(self._picture, request.match_info["id"])
+        if not pic:
+            raise web.HTTPNotFound(text="That picture isn't copied on the PC any more. Copy it again.")
+        thumb = request.query.get("thumb") == "1"
+        if not thumb and not pic.get("sent"):
+            pic["sent"] = True
+            log.info("Sending a copied picture")
+        # Kept by the browser for a while (private to it), so the preview and the download
+        # don't fetch it twice; the address changes with every picture copied.
+        return web.Response(
+            body=pic["thumb"] if thumb else pic["png"],
+            content_type="image/jpeg" if thumb else "image/png",
+            headers={"Cache-Control": "private, max-age=1800", "Content-Security-Policy": "sandbox",
+                     "Content-Disposition": attachment(pic["name"], "inline")})
+
     async def download(self, request):
         """Files copied on the PC: one file as it is; several, or a folder, as one zip."""
         if not self.logged_in(request):
             raise web.HTTPForbidden(text="Log in to Pocket Desk first.")
-        offer = self._offer_open(request.match_info["id"])
+        offer = self._offer_open(self._offer, request.match_info["id"])
         paths = [p for p in offer["paths"] if os.path.exists(p)] if offer else []
         if not paths:
             raise web.HTTPNotFound(text="Those files aren't copied on the PC any more. Copy them again.")
@@ -1238,6 +1292,7 @@ async def run(cfg, config_path, open_browser):
     app.router.add_get("/logout", desk.logout)
     app.router.add_get("/ws", desk.websocket)
     app.router.add_get("/files/{id}/{name}", desk.download)
+    app.router.add_get("/picture/{id}/{name}", desk.picture)
     app.router.add_post("/upload", desk.upload)
     for name, ctype in STATIC_FILES.items():
         app.router.add_get("/" + name, static_file(name, ctype))

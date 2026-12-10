@@ -13,6 +13,7 @@ to your phone and turns your touches into mouse and keyboard input.
 - **More than one screen?** 🖥 switches between them, and Next app follows an app to its screen.
 - Works from a laptop's browser too: the mouse, scrolling and the keyboard go straight to the PC.
 - **Shared clipboard**: copy on the PC, paste on your phone or laptop, and the other way.
+  Pictures copied on the PC (screenshots) come over too.
 - **File transfer**: download files you copy on the PC; send files to the PC by picking them,
   dropping them on the page or pasting them.
 - Add it to your Home Screen and it runs full-screen like an app.
@@ -156,8 +157,8 @@ browser; the PC being controlled is still Windows.
 
 ## Clipboard
 
-Text copied on one side can be pasted on the other. (Files: see [Files](#files). Pictures
-copied on the PC stay there.)
+Text copied on one side can be pasted on the other, and a picture copied on the PC can be
+copied or saved on your phone or laptop. (Files: see [Files](#files).)
 
 **PC → your phone or laptop**
 
@@ -178,6 +179,12 @@ copied on the PC stay there.)
 
 The **📋** card also shows what's on the PC's clipboard right now, with a **Copy to this phone**
 (or computer) button.
+
+**Pictures copied on the PC** (a screenshot, or **Copy image** in a browser) pop up with a small
+preview and a **Download** button. Tap the preview, or open **📋**, to see the picture itself:
+on a phone, touch and hold it to **Copy** it or **Save to Photos**; on a laptop, right-click it
+and choose **Copy image**. (When an app copies text and a picture together, as spreadsheets
+do, the text is what's shared.) Pictures go to the PC as files: see [Files](#files).
 
 Good to know:
 
@@ -290,7 +297,7 @@ installed; remove them in **Settings → Apps** if you don't need them.
 ## Limits
 
 - Windows only. Shows one screen at a time (🖥 switches).
-- No sound. Pictures copied on the PC aren't shared (copy the picture file instead).
+- No sound.
 - Keep the PC unlocked: the lock screen and UAC prompts can't be controlled.
 
 ## Development

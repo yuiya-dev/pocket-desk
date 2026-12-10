@@ -354,7 +354,9 @@ def activate_window(hwnd):
 # --- clipboard: text, and files copied in File Explorer --------------------------
 
 CF_UNICODETEXT = 13
+CF_BITMAP = 2                 # a picture (Windows also offers it as CF_DIB)
 CF_DIB = 8                    # a picture, as a bitmap
+CF_DIBV5 = 17
 CF_HDROP = 15                 # files copied in File Explorer
 GMEM_MOVEABLE = 0x0002
 DROPEFFECT_COPY = 1
@@ -439,11 +441,18 @@ def _hdrop_files(h):
     return files
 
 
+def _has_picture():
+    return any(user32.IsClipboardFormatAvailable(f)
+               for f in (CF_DIB, CF_DIBV5, CF_BITMAP, user32.RegisterClipboardFormatW("PNG")))
+
+
 def get_clipboard(max_chars):
     """What's copied on this PC, as (kind, value): ("text", s); ("files", [paths]) for files
-    or folders copied in File Explorer; ("none", None) for nothing or something else (a
-    picture); ("private", None) when the program that copied it marked it private; ("big",
-    None) for text over max_chars; ("busy", None) if another program held the clipboard."""
+    or folders copied in File Explorer; ("picture", None) for a picture alone (a screenshot,
+    or Copy image in a browser), read with get_clipboard_picture; ("none", None) for nothing
+    or something else; ("private", None) when the program that copied it marked it private;
+    ("big", None) for text over max_chars; ("busy", None) if another program held the
+    clipboard. Text wins over a picture copied with it (cells from a spreadsheet, say)."""
     if not _open_clipboard():
         return "busy", None
     try:
@@ -455,7 +464,7 @@ def get_clipboard(max_chars):
             if files:
                 return "files", files
         if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
-            return "none", None
+            return ("picture", None) if _has_picture() else ("none", None)
         h = user32.GetClipboardData(CF_UNICODETEXT)
         p = kernel32.GlobalLock(h) if h else None
         if not p:
@@ -469,6 +478,37 @@ def get_clipboard(max_chars):
             kernel32.GlobalUnlock(h)
     finally:
         user32.CloseClipboard()
+
+
+def get_clipboard_picture(max_pixels=50_000_000):
+    """The picture copied on this PC: (PNG bytes, the picture opened with PIL), or None
+    (no picture, over max_pixels, or the clipboard stayed busy). A PNG copied as one (most
+    apps add it) is passed on as it is; a plain bitmap is turned into a PNG."""
+    from PIL import Image
+    for _ in range(25):
+        try:
+            fmt, data = Image.core.grabclipboard_win32()   # (what ImageGrab.grabclipboard uses)
+            break
+        except OSError:
+            time.sleep(0.02)          # another program is using the clipboard right now
+    else:
+        return None
+    if fmt not in ("PNG", "DIB") or not data:
+        return None
+    try:
+        im = Image.open(io.BytesIO(data), formats=[fmt])
+        if im.width * im.height > max_pixels:
+            return None
+        im.load()
+        if fmt == "PNG":
+            return bytes(data), im
+        if im.mode == "RGBA" and im.getextrema()[3] == (0, 0):
+            im = im.convert("RGB")    # a bitmap that doesn't use its see-through channel
+        out = io.BytesIO()
+        im.save(out, "PNG", compress_level=1)
+        return out.getvalue(), im
+    except Exception:
+        return None
 
 
 def _set_clipboard(items):
